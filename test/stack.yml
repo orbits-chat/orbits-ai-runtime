@@ -1,0 +1,31 @@
+# Isolated test services, no published ports or production credentials.
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: orbits
+      POSTGRES_PASSWORD: test-runtime-db
+    healthcheck:
+      test: [CMD, pg_isready, -U, orbits]
+      interval: 1s
+      retries: 40
+  s3:
+    image: chrislusf/seaweedfs:4.57
+    command: server -dir=/data -s3
+  orbits:
+    image: ghcr.io/orbits-chat/orbits@sha256:a17dbae43418a43c4c4b7334e08b1cafab572142031b39480fbe727bd25f4800
+    environment:
+      ORBITS_DB_URL: jdbc:postgresql://postgres:5432/orbits
+      ORBITS_DB_PASSWORD: test-runtime-db
+      ORBITS_S3_ENDPOINT: http://s3:8333
+      ORBITS_S3_ACCESS_KEY: test-runtime-access
+      ORBITS_S3_SECRET_KEY: test-runtime-s3
+    depends_on:
+      postgres: { condition: service_healthy }
+      s3: { condition: service_started }
+  e2e:
+    image: orbits-ai-runtime:local
+    depends_on: [orbits]
+    volumes: ["./:/app/test:ro"]
+    command: [node, test/e2e.mjs]
+    read_only: true

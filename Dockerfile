@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
+WORKDIR /app
+COPY package.json package-lock.json ./
+# All locked dependencies are pure JavaScript. No target architecture emulation needed.
+RUN npm ci --ignore-scripts --omit=dev --no-fund --no-audit
+
+FROM node:22-alpine
+LABEL org.opencontainers.image.source="https://github.com/orbits-chat/orbits-ai-runtime" \
+      org.opencontainers.image.licenses="Apache-2.0"
+WORKDIR /app
+ENV NODE_ENV=production
+COPY --from=deps /app/node_modules/ ./node_modules/
+COPY package.json LICENSE ./
+COPY src/*.mjs ./src/
+USER node
+CMD ["node", "src/main.mjs"]

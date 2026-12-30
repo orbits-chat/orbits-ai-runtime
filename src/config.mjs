@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+import { readFileSync, statSync } from 'node:fs'
+
+function check(ok, field) {
+  if (!ok) throw new Error(`Invalid or missing ${field}`)
+}
+
+function read(path, field) {
+  try {
+    const stat = statSync(path)
+    if (stat.isFile() && stat.size <= 256 * 1024) return readFileSync(path, 'utf8')
+  } catch { /* Do not include paths or file contents in errors. */ }
+  throw new Error(`Cannot read ${field} (regular file, max 256 KiB)`)
+}
+
+function keys(obj, allowed, field) {
+  check(obj && typeof obj === 'object' && !Array.isArray(obj) && Object.keys(obj).every(k => allowed.includes(k)), field)
+}
+
+export function config(env) {
+  function secret(name, required = true) {
+    check(typeof name === 'string' && /^[A-Z][A-Z0-9_]*$/.test(name), 'secret variable name')
+    const file = env[`${name}_FILE`]
+    check(!(file && env[name]), `${name}: set either the value or its _FILE, not both`)
+    const value = file ? read(file, name).trim() : env[name]?.trim()
+    check((value || (!required && !file)) && !/[\r\n]/.test(value ?? ''), name)
+    return value
+  }
+  function endpoint(value, field) {
+    check(URL.canParse(value), field)
+    const url = new URL(value)
+    check(!url.username && !url.password && !url.search && !url.hash &&
+      (url.protocol === 'https:' || (url.protocol === 'http:' && env.ALLOW_HTTP === 'true')), `${field} (HTTPS required unless ALLOW_HTTP=true)`)
+    return url
+  }
+  const orbits = endpoint(env.ORBITS_URL, 'ORBITS_URL')
+  check(orbits.pathname === '/', 'ORBITS_URL: use the server origin')
+  const base = endpoint(env.LLM_BASE_URL, 'LLM_BASE_URL').href.replace(/\/$/, '')
+  const key = secret('LLM_API_KEY', false)
+  let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]
+  if (env.AGENTS_FILE) {
+    try { entries = JSON.parse(read(env.AGENTS_FILE, 'AGENTS_FILE')) }
+    catch { throw new Error('Cannot read AGENTS_FILE as JSON') }
+  }
+  check(Array.isArray(entries) && entries.length >= 1 && entries.length <= 10, 'agents (1–10)')
+  const agents = entries.map(a => {
+    keys(a, ['tokenEnv', 'model', 'systemPrompt', 'channels', 'allowDms', 'peers', 'skills', 'mcp'], 'agent fields')
+    const model = a.model ?? env.LLM_MODEL
+    check(typeof model === 'string' && model.trim(), 'LLM_MODEL or model')
+    const system = a.systemPrompt ?? env.SYSTEM_PROMPT ?? 'Answer concisely in the language of the question.'
+    check(typeof system === 'string', 'systemPrompt')
+    check(a.allowDms === undefined || typeof a.allowDms === 'boolean', 'allowDms')
+    check(a.channels === undefined || (Array.isArray(a.channels) && a.channels.every(id => typeof id === 'string' && /^[1-9]\d*$/.test(id))), 'channels')
+    const peers = a.peers ?? []
+    check(Array.isArray(peers) && peers.every(h => typeof h === 'string' && /^[\w.-]+$/.test(h)), 'peers (bot handles without @)')
+    const skills = new Map()
+    if (a.skills !== undefined) {
+      check(a.skills && typeof a.skills === 'object' && !Array.isArray(a.skills) && Object.keys(a.skills).length <= 32, 'skills')
+      for (const [name, file] of Object.entries(a.skills)) {
+        check(/^[\w-]{1,64}$/.test(name) && typeof file === 'string', 'skill name or file')
+        skills.set(name, read(file, 'skill'))
+      }
+    }
+    let mcp
+    if (a.mcp !== undefined) {
+      keys(a.mcp, ['url', 'tokenEnv', 'tools'], 'mcp fields')
+      const { url, tokenEnv, tools } = a.mcp
+      check(Array.isArray(tools) && tools.length > 0 && tools.length <= 32 && tools.every(t =>
+        typeof t === 'string' && /^[\w-]{1,64}$/.test(t) && t !== 'load_skill'), 'mcp.tools')
+      mcp = { url: endpoint(url, 'mcp.url'), token: tokenEnv === undefined ? undefined : secret(tokenEnv), tools: new Set(tools) }
+    }
+    return { token: secret(a.tokenEnv), base, key, model, system, channels: a.channels, allowDms: a.allowDms ?? true, peers, skills, mcp }
+  })
+  check(new Set(agents.map(a => a.token)).size === agents.length, 'duplicate bot token')
+  return { origin: orbits.origin, agents }
+}

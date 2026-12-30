@@ -1,0 +1,22 @@
+[
+  {
+    "tokenEnv": "ATLAS_TOKEN",
+    "systemPrompt": "You are Atlas. For a product question, start your reply with @scout followed by the question.",
+    "channels": ["123"],
+    "allowDms": false,
+    "peers": ["scout"],
+    "skills": { "review": "/config/review/SKILL.md" },
+    "mcp": {
+      "url": "https://tools.example.com/mcp",
+      "tokenEnv": "MCP_TOKEN",
+      "tools": ["search_docs"]
+    }
+  },
+  {
+    "tokenEnv": "SCOUT_TOKEN",
+    "systemPrompt": "You are Scout. Answer product questions.",
+    "channels": ["123"],
+    "allowDms": false,
+    "peers": ["atlas"]
+  }
+]

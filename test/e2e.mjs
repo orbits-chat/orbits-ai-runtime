@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: Apache-2.0
+// Runs only in the disposable Compose stack. Use the actual image command and a fake streaming model.
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { once } from 'node:events'
+
+const origin = 'http://orbits:8080'
+async function until(find, name, timeout = 10_000) {
+  const end = Date.now() + timeout
+  while (Date.now() < end) {
+    const result = await find()
+    if (result) return result
+    await sleep(50)
+  }
+  throw new Error(`Timed out waiting for ${name}`)
+}
+async function post(path, body, token) {
+  const res = await fetch(origin + path, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json',
+    ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) })
+  const json = await res.json()
+  assert.ok(res.ok && !json.error, `${path}: ${json.message ?? json.error?.code ?? res.status}`)
+  return json
+}
+await until(() => fetch(origin + '/health').then(r => r.ok, () => false), 'Orbits', 90_000)
+const alice = await post('/v1/auth/signup', { handle: 'alice', email: 'alice@example.test', password: crypto.randomUUID(), displayName: 'Alice' })
+const workspace = await post('/v1/workspaces', { name: 'Runtime test' }, alice.token)
+const bot = await post(`/v1/workspaces/${workspace.id}/bots`, { handle: 'atlas', displayName: 'Atlas' }, alice.token)
+const botId = bot.bot.user.id
+const scout = await post(`/v1/workspaces/${workspace.id}/bots`, { handle: 'scout', displayName: 'Scout' }, alice.token)
+const scoutId = scout.bot.user.id
+const rpc = body => post('/v1/rpc', body, alice.token)
+const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
+const dm = await create('DM')
+const channel = await create('CHANNEL')
+const calls = []
+const model = createServer(async (req, res) => {
+  assert.equal(req.url, '/v1/chat/completions')
+  assert.equal(req.headers.authorization, 'Bearer test-model')
+  let body = ''
+  for await (const chunk of req) body += chunk
+  const { messages, stream, model: id } = JSON.parse(body)
+  assert.equal(stream, true)
+  calls.push(messages.map(m => m.content))
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+  if (messages.at(-1).content.includes('delegate')) {
+    delta(id === 'scout' ? '@atlas delegate done' : '@scout delegate please')
+  } else {
+    delta('안녕')
+    await sleep(messages.at(-1).content === 'stop' ? 2000 : 450)
+    delta('하세요')
+  }
+  res.end('data: [DONE]\n\n')
+})
+model.listen(0, '127.0.0.1')
+await once(model, 'listening')
+const runner = spawn(process.execPath, ['src/main.mjs'], { env: { ORBITS_URL: origin, AGENTS_FILE: 'test/agents.json', ATLAS_TOKEN: bot.token, SCOUT_TOKEN: scout.token, ALLOW_HTTP: 'true',
+  LLM_MODEL: 'fake', LLM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, LLM_API_KEY: 'test-model' } })
+let output = ''
+runner.stdout.on('data', b => { output += b })
+runner.stderr.pipe(process.stderr)
+const client = new WebSocket('ws://orbits:8080/v1/ws', 'orbits.v1.json')
+const frames = []
+client.onmessage = m => frames.push(JSON.parse(m.data))
+const send = async (conversationId, text, threadRootSeq = '0') => {
+  const mentions = text.startsWith('@atlas') ? [{ userId: botId, offset: 0, length: 6 }] : []
+  const r = await rpc({ send: { conversationId, clientMsgId: crypto.getRandomValues(new BigUint64Array(1))[0].toString(),
+    plain: { message: { content: { text, mentions }, threadRootSeq } } } })
+  return r.sendResult.seq
+}
+async function reply(conv, root = '0', text = '안녕하세요') {
+  const result = await until(() => frames.flatMap(f => f.events?.events ?? []).find(e => e.conversationId === conv && e.senderId === botId && e.plain?.message?.streamId), 'stored reply')
+  assert.equal(result.plain.message.threadRootSeq ?? '0', root)
+  assert.equal(result.plain.message.content.text, text)
+  frames.length = 0
+  await sleep(100)
+}
+try {
+  await once(client, 'open')
+  client.send(JSON.stringify({ reqId: '1', auth: { token: alice.token, protocolVersion: 1 } }))
+  await until(() => frames.some(f => f.ready) && output.includes('connected as @atlas') && output.includes('connected as @scout'), 'authentication')
+  await send(dm, 'private')
+  await reply(dm)
+  await send(channel, 'unrelated')
+  const root = await send(channel, '@atlas hello')
+  await reply(channel, root)
+  assert.deepEqual(calls[1].slice(1), ['@atlas hello'])
+  await send(channel, 'continue', root)
+  await reply(channel, root)
+  assert.deepEqual(calls[2].slice(1), ['@atlas hello', '안녕하세요', 'continue'])
+  await send(dm, 'stop')
+  const { streamDelta } = await until(() => frames.find(f => f.streamDelta), 'live delta')
+  client.send(JSON.stringify({ reqId: '2', streamCancel: { conversationId: dm, streamId: streamDelta.streamId } }))
+  await reply(dm, '0', '안녕')
+  assert.equal(calls.length, 4)
+  const handoff = await send(channel, '@atlas delegate')
+  const replies = () => frames.flatMap(f => f.events?.events ?? []).filter(e => e.plain?.message?.threadRootSeq === handoff)
+  await until(() => replies().length >= 2, 'peer handoff')
+  await sleep(400)
+  assert.deepEqual(replies().map(e => e.senderId), [botId, scoutId])
+  assert.equal(replies()[0].plain.message.content.mentions[0].userId, scoutId)
+  assert.equal(replies()[1].plain.message.content.mentions, undefined)
+  assert.equal(calls.length, 6)
+  console.log('PASS: two authenticated bots, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff')
+} finally {
+  runner.kill()
+  client.close()
+  model.close()
+  model.closeAllConnections()
+}

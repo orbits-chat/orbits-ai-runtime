@@ -1,0 +1,4 @@
+[
+  { "tokenEnv": "ATLAS_TOKEN", "peers": ["scout"] },
+  { "tokenEnv": "SCOUT_TOKEN", "peers": ["atlas"], "model": "scout" }
+]

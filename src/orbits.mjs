@@ -1,0 +1,239 @@
+// SPDX-License-Identifier: Apache-2.0
+// Adapted from orbits-chat/orbits examples/llm-bridge (Apache-2.0); one outbound session per bot.
+import { answer } from './model.mjs'
+
+const randomId = () => crypto.getRandomValues(new BigUint64Array(1))[0].toString()
+const threadOf = message => message.threadRootSeq ?? '0'
+
+export class Runner {
+  online = new Map()
+  running = 0
+  starts = []
+
+  take(now = Date.now()) {
+    this.starts = this.starts.filter(at => now - at < 60_000)
+    if (this.running >= 3 || this.starts.length >= 30) return false
+    this.starts.push(now)
+    this.running++
+    return true
+  }
+}
+
+export function target(agent, me, conversation, event, participating) {
+  const message = event.plain?.message
+  if (!message?.content?.text || event.senderId === me || !conversation || conversation.e2ee || conversation.archived) return
+  const root = threadOf(message)
+  if (conversation.kind === 'DM') return agent.allowDms ? root : undefined
+  if (!['GROUP', 'CHANNEL'].includes(conversation.kind) || (agent.channels && !agent.channels.includes(conversation.id))) return
+  const mentions = message.content.mentions ?? []
+  if (!mentions.some(m => m.userId === me) && !(participating && !mentions.length)) return
+  return root === '0' ? event.seq : root
+}
+
+// A new top-level mention never forwards unrelated channel history to the provider.
+async function context(session, event) {
+  const { conversationId, seq } = event
+  const rootSeq = threadOf(event.plain.message)
+  let history = []
+  if (rootSeq !== '0') {
+    const { events } = await session.request({ getThread: { conversationId, rootSeq, limit: 64 } })
+    if (!events.hasMore) history = (events.events ?? []).filter(e => BigInt(e.seq) < BigInt(seq))
+  } else if (session.conversations.get(conversationId)?.kind === 'DM') {
+    const { events } = await session.request({ getHistory: { conversationId, beforeSeq: seq, limit: 12 } })
+    history = (events.events ?? []).filter(e => !e.plain?.message || threadOf(e.plain.message) === '0')
+  }
+  const messages = []
+  const edits = new Map()
+  let bytes = 0
+  for (const e of [...history, event].reverse()) {
+    const change = e.plain?.edit ?? e.plain?.delete
+    if (change && !edits.has(change.targetSeq)) edits.set(change.targetSeq, change.content?.text ?? '')
+    const text = edits.get(e.seq) ?? e.plain?.message?.content?.text
+    if (!text) continue
+    bytes += Buffer.byteLength(text)
+    if (bytes > 32_768 || messages.length >= 12) break
+    messages.unshift({ role: e.senderId === session.me ? 'assistant' : 'user', content: text })
+  }
+  return [{ role: 'system', content: session.agent.system }, ...messages]
+}
+
+export class Session {
+  id = 0
+  pending = new Map()
+  conversations = new Map()
+  active = new Map()
+  threads = new Set()
+  seen = new Set()
+
+  handoffs = new Set()
+
+  constructor(ws, origin, agent, runner) {
+    Object.assign(this, { ws, origin, agent, runner })
+  }
+
+  ready(user) {
+    this.me = user.id
+    this.handle = user.handle
+    this.runner.online.set(this.handle, this)
+  }
+
+  // Only the sender can arm a single-use handoff. A handle in arbitrary bot output is never sufficient.
+  handoff(content, conversationId, streamId) {
+    if (this.conversations.get(conversationId)?.kind === 'DM') return
+    const handle = /^@([\w.-]+)(?=\s|$)/.exec(content.text)?.[1]
+    const peer = this.runner.online.get(handle)
+    if (!peer || peer === this || !this.agent.peers.includes(handle) || !peer.agent.peers.includes(this.handle)) return
+    if (peer.agent.channels && !peer.agent.channels.includes(conversationId)) return
+    content.mentions = [{ userId: peer.me, offset: 0, length: Buffer.byteLength(`@${handle}`) }]
+    peer.handoffs.add(`${conversationId}:${this.me}:${streamId}`)
+    if (peer.handoffs.size > 32) peer.handoffs.delete(peer.handoffs.values().next().value)
+  }
+
+  request(op) {
+    return new Promise((resolve, reject) => {
+      const reqId = String(++this.id)
+      if (this.ws.readyState !== WebSocket.OPEN) throw new Error('Disconnected')
+      this.ws.send(JSON.stringify({ reqId, ...op }))
+      const timer = setTimeout(() => {
+        this.pending.delete(reqId)
+        reject(new Error('Orbits timeout'))
+        this.ws.close()
+      }, 15_000)
+      this.pending.set(reqId, frame => {
+        clearTimeout(timer)
+        if (!frame || frame.error) reject(new Error('Orbits request failed', { cause: frame?.error?.code }))
+        else resolve(frame)
+      })
+    })
+  }
+
+  fire(op) {
+    if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(op))
+  }
+
+  close() {
+    for (const resolve of this.pending.values()) resolve(null)
+    this.pending.clear()
+    for (const job of this.active.values()) job.abort.abort('disconnected')
+    this.runner.online.delete(this.handle)
+    this.me = undefined
+  }
+
+  remember({ id, workspaceId, kind, archived, e2ee }) {
+    this.conversations.set(id, { id, workspaceId, kind, archived, e2ee })
+    if (archived) this.active.get(id)?.abort.abort('removed')
+  }
+
+  frame(f) {
+    if (f.reqId && f.reqId !== '0') {
+      this.pending.get(f.reqId)?.(f)
+      this.pending.delete(f.reqId)
+      return
+    }
+    if (!this.me) return
+    if (f.conversationUpdated) this.remember(f.conversationUpdated.conversation)
+    if (f.conversationRemoved) {
+      const id = f.conversationRemoved.conversationId
+      this.conversations.delete(id)
+      this.active.get(id)?.abort.abort('removed')
+      for (const key of this.threads) if (key.startsWith(`${id}:`)) this.threads.delete(key)
+    }
+    if (f.streamCancel) {
+      const job = this.active.get(f.streamCancel.conversationId)
+      if (job?.streamId === f.streamCancel.streamId) job.abort.abort('stop')
+    }
+    for (const event of f.events?.events ?? []) {
+      this.receive(event).catch(() => console.error('Orbits event failed; check connection and membership'))
+    }
+  }
+
+  async receive(event) {
+    const { conversationId: id, senderId, seq } = event
+    const message = event.plain?.message
+    if (!message?.content?.text || senderId === this.me || this.seen.has(`${id}:${seq}`)) return
+    const delegated = this.handoffs.delete(`${id}:${senderId}:${message.streamId}`)
+    if (message.streamId && !(delegated && message.content.mentions?.some(m => m.userId === this.me))) return
+    this.seen.add(`${id}:${seq}`)
+    if (this.seen.size > 512) this.seen.delete(this.seen.values().next().value)
+    if (!this.conversations.has(id)) {
+      // A live push can precede ConversationUpdated. Only the latest page is needed for a newly active chat.
+      this.refresh ??= this.request({ listConversations: { limit: 100 } }).then(({ conversations }) => {
+        for (const c of conversations.conversations ?? []) if (!this.conversations.has(c.id)) this.remember(c)
+      }).finally(() => { this.refresh = undefined })
+      await this.refresh
+    }
+    const conversation = this.conversations.get(id)
+    const root = target(this.agent, this.me, conversation, event, this.threads.has(`${id}:${threadOf(message)}`))
+    if (!root || !this.me) return
+    if (this.active.has(id) || !this.runner.take()) {
+      console.warn('Busy or rate limited; skipped event')
+      return
+    }
+    const job = { streamId: randomId(), abort: new AbortController() }
+    this.active.set(id, job)
+    const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(120_000)])
+    try {
+      const member = await fetch(`${this.origin}/v1/workspaces/${conversation.workspaceId}/members/${senderId}`, {
+        headers: { authorization: `Bearer ${this.agent.token}`, accept: 'application/json' }, redirect: 'error',
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+      })
+      if (!member.ok) throw new Error('Cannot verify sender')
+      const { user } = await member.json()
+      if (user?.id !== senderId || Boolean(user.isBot) !== delegated) return
+      const messages = await context(this, event)
+      signal.throwIfAborted()
+      await this.reply(id, root, job.streamId, messages, signal, delegated)
+      if (root !== '0' && !signal.aborted) {
+        this.threads.add(`${id}:${root}`)
+        if (this.threads.size > 256) this.threads.delete(this.threads.values().next().value)
+      }
+    } finally {
+      this.runner.running--
+      this.active.delete(id)
+    }
+  }
+
+  async reply(conversationId, threadRootSeq, streamId, messages, signal, delegated) {
+    const typing = kind => this.fire({ typing: { conversationId, threadRootSeq, kind } })
+    await this.request({ streamStart: { conversationId, threadRootSeq, streamId } })
+    typing('THINKING')
+    let text = '', sent = 0
+    const ticker = setInterval(() => {
+      if (sent === text.length || signal.aborted) return
+      // At most 2048 UTF-16 units fit comfortably in the 8 KiB delta limit. Keep surrogate pairs together.
+      let end = Math.min(sent + 2048, text.length)
+      if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--
+      if (end > sent) this.fire({ streamDelta: { conversationId, streamId, text: text.slice(sent, end) } })
+      sent = end
+    }, 250)
+    try {
+      signal.throwIfAborted()
+      let bytes = 0
+      const agent = delegated ? { ...this.agent, mcp: undefined } : this.agent
+      for await (const chunk of answer(agent, messages, signal, () => typing('TOOL_USE'))) {
+        bytes += Buffer.byteLength(chunk)
+        if (bytes > 16_000) {
+          const prefix = Buffer.from(chunk).subarray(0, 16_000 - Buffer.byteLength(text))
+          text += new TextDecoder().decode(prefix, { stream: true }) + ' …'
+          break
+        }
+        text += chunk
+      }
+    } catch (error) {
+      if (signal.reason === 'stop') text = text.trim() || '(stopped)'
+      else if (signal.reason === 'removed' || !this.me) return
+      else {
+        // Upstream errors may echo keys, prompts or private tool output.
+        console.error(/^Model HTTP \d{3}$/.test(error.message) ? error.message : 'Model or tool request failed')
+        text = signal.aborted ? 'Request timed out.' : 'Model or tool request failed.'
+      }
+    } finally {
+      clearInterval(ticker)
+      typing('STOPPED')
+    }
+    const content = { text: text.trim() || '(no answer)' }
+    if (!delegated && !signal.aborted) this.handoff(content, conversationId, streamId)
+    const final = { conversationId, clientMsgId: randomId(), plain: { message: { threadRootSeq, content } } }
+    await this.request({ streamEnd: { streamId, final } })
+  }
+}
