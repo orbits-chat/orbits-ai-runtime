@@ -115,7 +115,7 @@ export class Session {
     for (const resolve of this.pending.values()) resolve(null)
     this.pending.clear()
     for (const job of this.active.values()) job.abort.abort('disconnected')
-    this.runner.online.delete(this.handle)
+    if (this.runner.online.get(this.handle) === this) this.runner.online.delete(this.handle)
     this.me = undefined
   }
 
@@ -173,16 +173,19 @@ export class Session {
     this.active.set(id, job)
     const signal = AbortSignal.any([job.abort.signal, AbortSignal.timeout(120_000)])
     try {
-      const member = await fetch(`${this.origin}/v1/workspaces/${conversation.workspaceId}/members/${senderId}`, {
-        headers: { authorization: `Bearer ${this.agent.token}`, accept: 'application/json' }, redirect: 'error',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)])
-      })
-      if (!member.ok) throw new Error('Cannot verify sender')
-      const { user } = await member.json()
-      if (user?.id !== senderId || Boolean(user.isBot) !== delegated) return
+      // A paired runner has no general REST privileges. Core verifies its trigger before accepting StreamStart.
+      if (!this.agent.id) {
+        const member = await fetch(`${this.origin}/v1/workspaces/${conversation.workspaceId}/members/${senderId}`, {
+          headers: { authorization: `Bearer ${this.agent.token}`, accept: 'application/json' }, redirect: 'error',
+          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+        })
+        if (!member.ok) throw new Error('Cannot verify sender')
+        const { user } = await member.json()
+        if (user?.id !== senderId || Boolean(user.isBot) !== delegated) return
+      }
       const messages = await context(this, event)
       signal.throwIfAborted()
-      await this.reply(id, root, job.streamId, messages, signal, delegated)
+      await this.reply(id, root, job.streamId, messages, signal, delegated, seq)
       if (root !== '0' && !signal.aborted) {
         this.threads.add(`${id}:${root}`)
         if (this.threads.size > 256) this.threads.delete(this.threads.values().next().value)
@@ -193,9 +196,9 @@ export class Session {
     }
   }
 
-  async reply(conversationId, threadRootSeq, streamId, messages, signal, delegated) {
+  async reply(conversationId, threadRootSeq, streamId, messages, signal, delegated, seq) {
     const typing = kind => this.fire({ typing: { conversationId, threadRootSeq, kind } })
-    await this.request({ streamStart: { conversationId, threadRootSeq, streamId } })
+    await this.request({ streamStart: { conversationId, threadRootSeq, streamId, triggerSeq: this.agent.id ? seq : undefined } })
     typing('THINKING')
     let text = '', sent = 0
     const ticker = setInterval(() => {
@@ -234,6 +237,13 @@ export class Session {
     const content = { text: text.trim() || '(no answer)' }
     if (!delegated && !signal.aborted) this.handoff(content, conversationId, streamId)
     const final = { conversationId, clientMsgId: randomId(), plain: { message: { threadRootSeq, content } } }
-    await this.request({ streamEnd: { streamId, final } })
+    try {
+      await this.request({ streamEnd: { streamId, final } })
+    } catch (error) {
+      // A permitted peer may not have joined this channel. Keep the answer without delegating.
+      if (!this.agent.id || !content.mentions || error.cause !== 'FORBIDDEN') throw error
+      delete content.mentions
+      await this.request({ streamEnd: { streamId, final } })
+    }
   }
 }

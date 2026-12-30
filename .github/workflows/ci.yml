@@ -15,7 +15,13 @@ jobs:
         with: { persist-credentials: false }
       - run: docker build -t orbits-ai-runtime:local .
       - run: docker run --rm --network=none --read-only --tmpfs /tmp -v "$PWD/test:/app/test:ro" orbits-ai-runtime:local node --test test/runtime.test.mjs
-      - run: ./test/e2e.sh
+      - name: Bot compatibility on the pre-agent server
+        run: ./test/e2e.sh
+      - name: Paired agents on the native server
+        run: ./test/e2e.sh
+        env:
+          PAIRED: '1'
+          ORBITS_TEST_IMAGE: ghcr.io/orbits-chat/orbits:sha-cd837ff
   image:
     needs: test
     if: github.event_name == 'push'

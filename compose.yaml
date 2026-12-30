@@ -2,7 +2,7 @@ services:
   runner:
     image: ${RUNTIME_IMAGE:-ghcr.io/orbits-chat/orbits-ai-runtime:edge}
     env_file: [.env]
-    volumes: ["./config:/config:ro"]
+    volumes: ["./config:/config:ro", "runner-state:/data"]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -13,3 +13,5 @@ services:
       options:
         max-size: 5m
         max-file: '2'
+volumes:
+  runner-state:

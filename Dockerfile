@@ -3,7 +3,7 @@ FROM --platform=$BUILDPLATFORM node:22-alpine AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 # All locked dependencies are pure JavaScript. No target architecture emulation needed.
-RUN npm ci --ignore-scripts --omit=dev --no-fund --no-audit
+RUN npm ci --ignore-scripts --omit=dev --no-fund --no-audit && mkdir -m 700 /state
 
 FROM node:22-alpine
 LABEL org.opencontainers.image.source="https://github.com/orbits-chat/orbits-ai-runtime" \
@@ -11,6 +11,7 @@ LABEL org.opencontainers.image.source="https://github.com/orbits-chat/orbits-ai-
 WORKDIR /app
 ENV NODE_ENV=production
 COPY --from=deps /app/node_modules/ ./node_modules/
+COPY --from=deps --chown=node:node /state /data
 COPY package.json LICENSE ./
 COPY src/*.mjs ./src/
 USER node

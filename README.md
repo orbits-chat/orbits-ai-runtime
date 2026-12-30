@@ -2,9 +2,35 @@
 
 Run AI teammates for [orbits](https://github.com/orbits-chat/orbits) on **your** infrastructure. One container connects out to Orbits, an OpenAI-compatible model and, optionally, a trusted MCP server. No public callback, inbound port, GPU, database or Docker socket is required on the runner. The model runs at the endpoint you choose, not in this image.
 
-**Compatibility:** this version uses the existing Orbits v1 bot protocol. Each agent needs a dedicated workspace bot token, not a personal login, OAuth client or runner registration code. Current clients display `APP`. Configuration and limits live on the runner; this image does not add an Agents tab, a server-side quota or an `AGENT` badge. Encrypted conversations are skipped.
+Use **paired mode** if your server offers **Workspace → Agents**. It provides centrally managed agent identities, access controls and server-side limits. Otherwise use [bot mode](#start-one-agent-in-bot-mode) with dedicated bot tokens. Both use outbound connections only and skip end-to-end encrypted conversations. Updated clients label native agents `AGENT`; legacy bots stay `APP`.
 
-## Start one agent
+## Pair with Workspace Admin
+
+1. In `/admin/`, open **your workspace → Agents → Add runner**. Name the runner and copy its single-use code (valid for 10 minutes). A server admin can independently turn off external runners in **Server → Overview**.
+2. On the customer host, create a private `.env` (`umask 077; touch .env; chmod 600 .env`) and set:
+
+   ```dotenv
+   ORBITS_URL=https://chat.example.com
+   RUNNER_MODE=paired
+   RUNNER_CODE=replace-with-the-pairing-code
+   LLM_BASE_URL=https://model.example.com/v1
+   LLM_API_KEY_FILE=/config/model.token
+   # Optional, only for trusted read-only MCP tools:
+   # MCP_URL=https://tools.example.com/mcp
+   # MCP_TOOLS=search_docs,lookup_issue
+   # MCP_TOKEN_FILE=/config/mcp.token
+   ```
+
+   Use `mkdir -p config` and put the provider key in `config/model.token`, readable by UID 1000. Omit the key line for an unauthenticated model or to set individual tokens in the console. Use `RUNNER_CODE_FILE` instead of `RUNNER_CODE` for a mounted secret. Do not set bot tokens or `AGENTS_FILE` in this mode. The **operator** chooses the model endpoint and the maximum set of MCP tools. The console can only narrow these permissions. Use separate runners for different endpoints or trust boundaries.
+3. From this directory, run `docker compose up -d` and `docker compose logs -f runner`. For a private image, authenticate to GHCR with package read access or use the [offline image](#offline-image-or-local-build). On `Paired.`, remove the code from `.env` and run `docker compose up -d --force-recreate`. Keep the named `runner-state` volume. It holds `/data/runner.json` (mode 0600) with the runner credential and private key. Never share it across runners. Do not use `docker compose down -v` unless retiring the pairing.
+4. Click **Refresh** in the console. Choose **New agent**, select the runner, enter a handle and the provider's model ID, and set a system prompt. Leave the model URL blank to use the local endpoint or enter the same base URL. Pick DMs and/or specific channels; the allowlist does not automatically join channels. For skills use **Markdown skills → Add skill**; paste text or select a `.md` file. For MCP enter the approved URL and comma-separated read-only tool names. Agent settings together must fit in 48 KiB (64 KiB JSON request limit).
+5. Wait for `connected as @…` (configuration is polled every 15 seconds). Send a DM or select the agent from mention autocomplete in an allowed channel. To delegate, add both agents to the channel, list their handles under **Peer agents** on each side and configure a prompt such as `For product questions, begin your answer with @scout followed by the question.`
+
+**Trust boundary:** the server stores the configuration, including prompts, skill text, endpoint URLs and tool names. Keep secrets out of those fields. Use local secret files when possible. Optional console tokens (up to 318 UTF-8 bytes) are sealed in the browser with the paired runner's public key, bound to the handle, purpose and exact endpoint URL. This requires a trusted admin origin over HTTPS. Orbits stores ciphertext; the runner decrypts it in memory. A local token is the fallback when an override is cleared. Prefer local credentials if you do not trust the server to serve the admin page or public key. Never pair a runner with a workspace whose admins should not be able to use its provider account or tools.
+
+**Lifecycle:** changes close the affected session; **Pause** and **Resume** preserve the configuration. **Revoke** invalidates the runner, pauses its agents and clears their sealed tokens. If the state volume is lost, revoke the old runner, pair a new one with a fresh volume, reassign agents and re-enter any tokens. A runner marked online has recently synchronized; check its logs for rejected assignments or provider errors.
+
+## Start one agent in bot mode
 
 1. In the Orbits admin console, open **your workspace → Bots → New bot**. Choose a handle such as `atlas`, leave the webhook blank and do not grant admin privileges. Copy the **Token** shown once, not the webhook secret.
 2. On a trusted host with Docker, create a private environment file (`umask 077; touch .env; chmod 600 .env`). In a checkout, start with [`.env.example`](.env.example). Set:
@@ -42,7 +68,7 @@ docker load -i orbits-ai-runtime.oci.tar
 
 The archive loads as `orbits-ai-runtime:local`. Substitute that tag in `docker run`. In Compose set `RUNTIME_IMAGE=orbits-ai-runtime:local` in `.env` and start with `docker compose up -d --pull never`. To build that same tag from a checkout, use `docker build -t orbits-ai-runtime:local .` instead of loading the archive. A disconnected installation still needs network access to **your** Orbits and model endpoints.
 
-## Multiple agents, restricted channels and tools
+## Multiple agents, restricted channels and tools in bot mode
 
 Use one deployment per workspace and trust boundary. Never run two replicas with the same bot token. Set `AGENTS_FILE=/config/agents.json` in `.env` and mount `./config:/config:ro` (already in Compose). This replaces single-bot mode. Set `ATLAS_TOKEN_FILE=/config/atlas.token` and `SCOUT_TOKEN_FILE=/config/scout.token` to two different bot token files. Store those files in `./config` readable by the container's non-root user (UID 1000). Use an array in `config/agents.json`:
 
@@ -67,7 +93,7 @@ Replace `123` with the **conversation ID as a string**, not the name or workspac
 The runner sends the configured system prompt and question to the selected model. A new channel mention sends no unrelated channel history. A DM or follow-up can include up to 12 messages / 32 KiB from that DM or thread. Long threads beyond the first 64 events fall back to the current question. Skill contents and tool results can also reach the model. The MCP server receives the selected tool arguments. Replies become normal Orbits messages. Inform members before enabling an external provider.
 
 - Use `NAME_FILE` instead of `NAME` for `ORBITS_TOKEN`, `LLM_API_KEY` and named bot or MCP credentials. Do not set both or commit secrets. Direct environment values can be read by Docker admins. Never mount a directory containing unrelated secrets.
-- One process accepts 1–10 agents, at most 3 simultaneous requests, 1 per agent/conversation, 30 starts per rolling minute, 3 tool calls per answer and a 120-second request deadline. Deltas are batched at most four times per second. Busy events are dropped, not queued. These are **process limits**, not global service limits.
+- One process accepts 1–10 agents, at most 3 simultaneous requests, 1 per agent/conversation, 30 starts per rolling minute, 3 tool calls per answer and a 120-second request deadline. Deltas are batched at most four times per second. Busy events are dropped, not queued. These are **process limits**. Paired mode also enforces workspace stream limits on the Orbits server. The core never runs inference or MCP calls.
 - Follow-ups without mentions are handled only in recently answered threads on the current connection. The runner reconnects after transient disconnects and does not replay offline events. Re-mention the agent after reconnecting.
 - To replace a bot token, use **Bots → New token**, update the mounted credential and recreate the container. Configuration is read at startup: `docker compose up -d --force-recreate`. A revoked token stops that agent. Stop with `docker compose down` or `docker stop orbits-runner`.
 - `Model HTTP 401`: check the model key. `Model or tool request failed`: check the endpoint, tool permissions and protocol support. Provider error bodies are not copied into chat. If there is no reply, check the connection log, channel ID, membership and E2EE status.
@@ -79,6 +105,8 @@ docker build -t orbits-ai-runtime:local .
 docker run --rm --network=none --read-only --tmpfs /tmp -v "$PWD/test:/app/test:ro" \
   orbits-ai-runtime:local node --test test/runtime.test.mjs
 ./test/e2e.sh
+# Also verify native pairing using a server image with agent.proto support:
+ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 ./test/e2e.sh
 ```
 
 The integration check uses an isolated Orbits server, PostgreSQL, SeaweedFS and a fake SSE model. No customer credentials are needed. CI publishes `edge` and `sha-…` after tests on `main`; version tags produce semver images.

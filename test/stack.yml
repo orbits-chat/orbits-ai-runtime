@@ -13,7 +13,7 @@ services:
     image: chrislusf/seaweedfs:4.57
     command: server -dir=/data -s3
   orbits:
-    image: ghcr.io/orbits-chat/orbits@sha256:a17dbae43418a43c4c4b7334e08b1cafab572142031b39480fbe727bd25f4800
+    image: ${ORBITS_TEST_IMAGE:-ghcr.io/orbits-chat/orbits@sha256:a17dbae43418a43c4c4b7334e08b1cafab572142031b39480fbe727bd25f4800}
     environment:
       ORBITS_DB_URL: jdbc:postgresql://postgres:5432/orbits
       ORBITS_DB_PASSWORD: test-runtime-db
@@ -26,6 +26,9 @@ services:
   e2e:
     image: orbits-ai-runtime:local
     depends_on: [orbits]
+    environment:
+      PAIRED: ${PAIRED:-0}
+    tmpfs: [/tmp]
     volumes: ["./:/app/test:ro"]
     command: [node, test/e2e.mjs]
     read_only: true

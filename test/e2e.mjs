@@ -5,6 +5,7 @@ import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { once } from 'node:events'
+import { createPublicKey, publicEncrypt } from 'node:crypto'
 
 const origin = 'http://orbits:8080'
 async function until(find, name, timeout = 10_000) {
@@ -26,14 +27,14 @@ async function post(path, body, token) {
 await until(() => fetch(origin + '/health').then(r => r.ok, () => false), 'Orbits', 90_000)
 const alice = await post('/v1/auth/signup', { handle: 'alice', email: 'alice@example.test', password: crypto.randomUUID(), displayName: 'Alice' })
 const workspace = await post('/v1/workspaces', { name: 'Runtime test' }, alice.token)
-const bot = await post(`/v1/workspaces/${workspace.id}/bots`, { handle: 'atlas', displayName: 'Atlas' }, alice.token)
-const botId = bot.bot.user.id
-const scout = await post(`/v1/workspaces/${workspace.id}/bots`, { handle: 'scout', displayName: 'Scout' }, alice.token)
-const scoutId = scout.bot.user.id
+const base = `/v1/workspaces/${workspace.id}`
+const paired = process.env.PAIRED === '1'
+const bot = async handle => post(`${base}/bots`, { handle }, alice.token)
+const atlas = !paired && await bot('atlas')
+const scout = !paired && await bot('scout')
+let botId = atlas?.bot?.user.id, scoutId = scout?.bot?.user.id
 const rpc = body => post('/v1/rpc', body, alice.token)
 const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
-const dm = await create('DM')
-const channel = await create('CHANNEL')
 const calls = []
 const model = createServer(async (req, res) => {
   assert.equal(req.url, '/v1/chat/completions')
@@ -56,8 +57,12 @@ const model = createServer(async (req, res) => {
 })
 model.listen(0, '127.0.0.1')
 await once(model, 'listening')
-const runner = spawn(process.execPath, ['src/main.mjs'], { env: { ORBITS_URL: origin, AGENTS_FILE: 'test/agents.json', ATLAS_TOKEN: bot.token, SCOUT_TOKEN: scout.token, ALLOW_HTTP: 'true',
-  LLM_MODEL: 'fake', LLM_BASE_URL: `http://127.0.0.1:${model.address().port}/v1`, LLM_API_KEY: 'test-model' } })
+const modelUrl = `http://127.0.0.1:${model.address().port}/v1`
+const mode = paired ? {
+  RUNNER_MODE: 'paired', RUNNER_STATE_FILE: '/tmp/runner.json',
+  RUNNER_CODE: (await post(`${base}/agent-runners`, { name: 'e2e' }, alice.token)).code
+} : { AGENTS_FILE: 'test/agents.json', ATLAS_TOKEN: atlas.token, SCOUT_TOKEN: scout.token, LLM_MODEL: 'fake', LLM_API_KEY: 'test-model' }
+const runner = spawn(process.execPath, ['src/main.mjs'], { env: { ORBITS_URL: origin, ALLOW_HTTP: 'true', LLM_BASE_URL: modelUrl, ...mode } })
 let output = ''
 runner.stdout.on('data', b => { output += b })
 runner.stderr.pipe(process.stderr)
@@ -80,7 +85,23 @@ async function reply(conv, root = '0', text = '안녕하세요') {
 try {
   await once(client, 'open')
   client.send(JSON.stringify({ reqId: '1', auth: { token: alice.token, protocolVersion: 1 } }))
-  await until(() => frames.some(f => f.ready) && output.includes('connected as @atlas') && output.includes('connected as @scout'), 'authentication')
+  if (paired) {
+    await until(() => output.includes('Paired.'), 'runner pairing')
+    const registry = await fetch(origin + base + '/agents', { headers: { accept: 'application/json', authorization: `Bearer ${alice.token}` } }).then(r => r.json())
+    const { id, publicKey } = registry.runners[0]
+    const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), type: 'spki', format: 'der' })
+    async function add(handle, peer) {
+      const modelKey = publicEncrypt({ key, oaepHash: 'sha256', oaepLabel: Buffer.from(`orbits-agent-v1:model:${handle}:${modelUrl}`) }, Buffer.from('test-model')).toString('base64')
+      const agent = await post(base + '/agents', { handle, runnerId: id, model: handle, modelKey, modelUrl, peers: [peer], allChannels: true, allowDms: true }, alice.token)
+      assert.ok(agent.user.isAgent)
+      return agent.user.id
+    }
+    botId = await add('atlas', 'scout')
+    scoutId = await add('scout', 'atlas')
+  }
+  await until(() => frames.some(f => f.ready) && output.includes('connected as @atlas') && output.includes('connected as @scout'), 'authentication', 30_000)
+  const dm = await create('DM')
+  const channel = await create('CHANNEL')
   await send(dm, 'private')
   await reply(dm)
   await send(channel, 'unrelated')
@@ -103,7 +124,15 @@ try {
   assert.equal(replies()[0].plain.message.content.mentions[0].userId, scoutId)
   assert.equal(replies()[1].plain.message.content.mentions, undefined)
   assert.equal(calls.length, 6)
-  console.log('PASS: two authenticated bots, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff')
+  if (paired) {
+    frames.length = 0
+    const solo = await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'solo' } })
+    const id = solo.conversations.conversations[0].id
+    const question = await send(id, '@atlas delegate')
+    await reply(id, question, '@scout delegate please')
+    assert.equal(calls.length, 7)
+  }
+  console.log(`PASS: ${paired ? 'paired agents with sealed keys' : 'legacy bots'}, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff`)
 } finally {
   runner.kill()
   client.close()

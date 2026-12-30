@@ -6,6 +6,7 @@ import { once } from 'node:events'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { config } from '../src/config.mjs'
+import { assigned } from '../src/paired.mjs'
 import { Runner, Session, target } from '../src/orbits.mjs'
 import { answer } from '../src/model.mjs'
 
@@ -28,6 +29,24 @@ test('require explicit endpoints and bot secrets; refuse plaintext by default an
   }
   writeFileSync(file, JSON.stringify([{ tokenEnv: 'BOT', channels: [] }]))
   assert.equal(config(settings).agents[0].token, 'local-bot')
+})
+
+test('paired settings cannot redirect local credentials, enable new MCP tools or read paths', () => {
+  const settings = { ...env, RUNNER_MODE: 'paired', MCP_URL: 'https://tools.example/mcp', MCP_TOOLS: 'read' }
+  assert.throws(() => config(settings), /paired mode/)
+  const { paired } = config({ ...settings, ORBITS_TOKEN: '', LLM_API_KEY: 'local-key' })
+  const item = { user: { id: '4', handle: 'atlas', isAgent: true }, revision: '2' }
+  const load = spec => assigned(paired, { token: 'runner' }, { ...item, spec: { handle: 'atlas', model: 'test', ...spec } })
+  const agent = load({ skills: { review: '/not/a/file' }, mcpUrl: settings.MCP_URL, tools: ['read'] })
+  assert.deepEqual(agent.channels, [])
+  assert.equal(agent.allowDms, false)
+  assert.equal(agent.skills.get('review'), '/not/a/file')
+  assert.equal(agent.key, 'local-key')
+  assert.equal(agent.mcp.token, undefined)
+  for (const spec of [{ modelUrl: 'https://other.example' }, { mcpUrl: settings.MCP_URL, tools: ['write'] },
+    { mcpUrl: 'https://other.example', tools: ['read'] }, { modelKey: 'not-a-token' }, { paused: true }]) {
+    assert.throws(() => load(spec))
+  }
 })
 
 test('channel policy, explicit mentions, participating threads, DM toggle, no ciphertext/self replies', () => {

@@ -37,6 +37,15 @@ export function config(env) {
   check(orbits.pathname === '/', 'ORBITS_URL: use the server origin')
   const base = endpoint(env.LLM_BASE_URL, 'LLM_BASE_URL').href.replace(/\/$/, '')
   const key = secret('LLM_API_KEY', false)
+  if (env.RUNNER_MODE === 'paired') {
+    check(!env.AGENTS_FILE && !env.ORBITS_TOKEN && !env.ORBITS_TOKEN_FILE, 'paired mode cannot use bot tokens or AGENTS_FILE')
+    const mcp = env.MCP_URL && {
+      url: endpoint(env.MCP_URL, 'MCP_URL'), token: secret('MCP_TOKEN', false),
+      tools: new Set((env.MCP_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean))
+    }
+    return { origin: orbits.origin, paired: { base, key, mcp, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+  }
+  check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]
   if (env.AGENTS_FILE) {
     try { entries = JSON.parse(read(env.AGENTS_FILE, 'AGENTS_FILE')) }
