@@ -30,6 +30,19 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
 
 **Lifecycle:** changes close the affected session; **Pause** and **Resume** preserve the configuration. **Revoke** invalidates the runner, pauses its agents and clears their sealed tokens. If the state volume is lost, revoke the old runner, pair a new one with a fresh volume, reassign agents and re-enter any tokens. A runner marked online has recently synchronized; check its logs for rejected assignments or provider errors.
 
+## Channel participation and proactive messages (paired mode)
+
+Requires an Orbits server with `AgentAction` (migration V43) and an updated runner. Upgrade both before switching on any option in **Workspace → Agents → Manage**. No new environment variables or pairing are needed. All options default to off. A normal channel mention still opens a thread by default.
+
+- **Channel replies and participation**: reply on the main timeline to top-level mentions in permitted channels and groups. Choose a minimum interval of 0–86400 seconds per conversation (0 = every eligible mention). Existing threads stay in their thread. Without automatic participation the runner only includes its own and directly addressed top-level exchanges since connecting.
+- **Participate without a mention**: choose up to 20 allowed public channels and a minimum interval of 1–1440 minutes per channel. A new unaddressed human message can trigger a model decision. The runner can include recent top-level exchanges since connecting, subject to `HISTORY_SINCE`, 12 messages and 32 KiB. The model can stay silent. **Even a silent check sends content to the model, can cost money and consumes the interval.**
+- **Proactive DMs, channel posts and follow-ups → Add schedule**: choose a channel or a human member by handle, enter instructions and a first send time using your browser's timezone. Repeat every 15–10080 elapsed minutes or set 0 for once. For example, `Post a short weather advisory for Seoul only if heavy rain is forecast. Otherwise stay silent.` Timed runs use the admin prompt, not conversation history. They can use the agent's approved tools. Conditions are model judgments, not guaranteed monitoring.
+- **Add follow-up**: for the selected DM or channel, wait 1–10080 minutes after a successful non-delegated reply. The runner can use that answer and the follow-up instructions, not the rest of the conversation. Any newer timeline event cancels it. A follow-up never triggers a second one. Disconnecting or reconfiguring the agent drops pending follow-ups.
+
+Each schedule and follow-up can be paused independently. Limit: 10 rules per agent, one of each type per destination. Saving active automation joins the selected public channels. Removing a rule does not revoke access; narrow the channel allowlist separately. DMs require DM permission and are pinned to member IDs. The server checks blocks, membership and permissions again at delivery.
+
+The runner checks schedules every 10 seconds against server time, with a two-minute grace period and no backlog. It reserves each eligible turn on the server **before** inference. Reconnecting does not repeat a reservation. Failures, silent decisions and expired slots can mean a missed message. Automatic turns publish only a complete plain-text answer, without live deltas, mentions or delegation. Only model output starting with `POST:` is sent, with the prefix removed; `SKIP` and malformed output are ignored. Unmentioned checks and follow-ups cannot use tools. Inform members and budget for external API use before enabling these features.
+
 ## Web search (optional, both modes)
 
 For OpenAI-hosted search, use a model that supports the [Responses API web search tool](https://developers.openai.com/api/docs/guides/tools-web-search/). Configure the runner locally:
@@ -40,7 +53,7 @@ LLM_API_KEY_FILE=/config/model.token
 OPENAI_WEB_SEARCH=true
 ```
 
-Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for all agents on this runner, not for delegated turns. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
+Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for all agents on this runner, except on delegated turns, unmentioned checks and quiet follow-ups. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
 
 For self-hosted models, leave `OPENAI_WEB_SEARCH` off. Connect a trusted read-only search MCP server and allow its exact tool name on the runner and in the agent settings. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
 
@@ -104,11 +117,11 @@ Replace `123` with the **conversation ID as a string**, not the name or workspac
 
 ## Data flow and operations
 
-The runner sends the configured system prompt and question to the selected model. A new channel mention sends no unrelated channel history. A DM or follow-up can include up to 12 messages / 32 KiB from that DM or thread. Long threads beyond the first 64 events fall back to the current question. Skill contents and tool results can also reach the model. The MCP server receives the selected tool arguments. Replies become normal Orbits messages. Inform members before enabling an external provider.
+The runner sends the configured system prompt and question to the selected model. By default a new channel mention sends no unrelated channel history. A DM or follow-up can include up to 12 messages / 32 KiB from that DM or thread. Long threads beyond the first 64 events fall back to the current question. Skill contents and tool results can also reach the model. The MCP server receives the selected tool arguments. Replies become normal Orbits messages. Inform members before enabling an external provider.
 
 - Use `NAME_FILE` instead of `NAME` for `ORBITS_TOKEN`, `LLM_API_KEY` and named bot or MCP credentials. Do not set both or commit secrets. Direct environment values can be read by Docker admins. Never mount a directory containing unrelated secrets.
 - One process accepts 1–10 agents, at most 3 simultaneous requests, 1 per agent/conversation, 30 starts per rolling minute, 3 tool calls per answer and a 120-second request deadline. Deltas are batched at most four times per second. Busy events are dropped, not queued. These are **process limits**. Paired mode also enforces workspace stream limits on the Orbits server. The core never runs inference or MCP calls.
-- Follow-ups without mentions are handled only in recently answered threads on the current connection. The runner reconnects after transient disconnects and does not replay offline events. Re-mention the agent after reconnecting.
+- By default, replies without mentions in channels are handled only in recently answered threads on the current connection. The runner reconnects after transient disconnects and does not replay offline events. Re-mention the agent after reconnecting.
 - To replace a bot token, use **Bots → New token**, update the mounted credential and recreate the container. Configuration is read at startup: `docker compose up -d --force-recreate`. A revoked token stops that agent. Stop with `docker compose down` or `docker stop orbits-runner`.
 - `Model HTTP 401`: check the model key. `Model or tool request failed`: check the endpoint, tool permissions and protocol support. Provider error bodies are not copied into chat. If there is no reply, check the connection log, channel ID, membership and E2EE status.
 
@@ -119,7 +132,7 @@ docker build -t orbits-ai-runtime:local .
 docker run --rm --network=none --read-only --tmpfs /tmp -v "$PWD/test:/app/test:ro" \
   orbits-ai-runtime:local node --test test/runtime.test.mjs
 ./test/e2e.sh
-# Also verify native pairing using a server image with agent.proto support:
+# Also verify native pairing and automation using a server image with AgentAction support:
 ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 ./test/e2e.sh
 ```
 

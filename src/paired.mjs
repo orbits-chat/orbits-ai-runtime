@@ -49,6 +49,9 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
   return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '',
     base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), webSearch: local.webSearch, historySince: local.historySince, mcp,
     skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
+    replyInChannel: Boolean(spec.replyInChannel), replyIntervalSeconds: spec.replyIntervalSeconds ?? 0,
+    proactiveChannels: spec.proactiveChannelIds ?? [], proactiveIntervalMinutes: spec.proactiveIntervalMinutes ?? 0,
+    schedules: spec.schedules ?? [],
     channels: spec.allChannels ? undefined : (spec.channelIds ?? []), allowDms: Boolean(spec.allowDms) }
 }
 

@@ -27,10 +27,18 @@ export function target(agent, me, conversation, event, participating) {
   if (!['GROUP', 'CHANNEL'].includes(conversation.kind) || (agent.channels && !agent.channels.includes(conversation.id))) return
   const mentions = message.content.mentions ?? []
   if (!mentions.some(m => m.userId === me) && !(participating && !mentions.length)) return
-  return root === '0' ? event.seq : root
+  return root === '0' && !agent.replyInChannel ? event.seq : root
 }
 
-// A new top-level mention never forwards unrelated channel history to the provider.
+export function dueAt(rule, now) {
+  if (rule.paused || rule.afterSilenceMinutes) return
+  const start = Number(rule.startAt), every = (rule.repeatMinutes ?? 0) * 60_000
+  if (!Number.isSafeInteger(start) || start <= 0 || start > now || (every && (every < 900_000 || every > 604_800_000))) return
+  const due = every ? now - (now - start) % every : start
+  if (now - due < 120_000) return due
+}
+
+// Only explicitly selected channels can contribute unaddressed history. Never backfill a channel on reconnect.
 async function context(session, event) {
   const { conversationId, seq } = event
   const rootSeq = threadOf(event.plain.message)
@@ -38,9 +46,18 @@ async function context(session, event) {
   if (rootSeq !== '0') {
     const { events } = await session.request({ getThread: { conversationId, rootSeq, limit: 64 } })
     if (!events.hasMore) history = (events.events ?? []).filter(e => BigInt(e.seq) < BigInt(seq))
-  } else if (session.conversations.get(conversationId)?.kind === 'DM') {
-    const { events } = await session.request({ getHistory: { conversationId, beforeSeq: seq, limit: 12 } })
-    history = (events.events ?? []).filter(e => !e.plain?.message || threadOf(e.plain.message) === '0')
+  } else {
+    const dm = session.conversations.get(conversationId)?.kind === 'DM'
+    const observe = session.agent.proactiveChannels?.includes(conversationId)
+    if (dm || observe || session.agent.replyInChannel) {
+      const { events } = await session.request({ getHistory: { conversationId, beforeSeq: seq, limit: 12 } })
+      history = (events.events ?? []).filter(e => {
+        if (!dm && !(Number(e.createdAt) >= session.connectedAt)) return false
+        const m = e.plain?.message
+        if (!m) return true
+        return threadOf(m) === '0' && (dm || observe || e.senderId === session.me || m.content?.mentions?.some(v => v.userId === session.me))
+      })
+    }
   }
   const messages = []
   const edits = new Map()
@@ -67,15 +84,101 @@ export class Session {
   seen = new Set()
 
   handoffs = new Set()
+  cooldowns = new Map()
+  attempted = new Map()
+  followUps = new Map()
 
   constructor(ws, origin, agent, runner) {
     Object.assign(this, { ws, origin, agent, runner })
   }
 
-  ready(user) {
+  ready(user, serverTime = Date.now()) {
     this.me = user.id
     this.handle = user.handle
     this.runner.online.set(this.handle, this)
+    this.connectedAt = Number(serverTime)
+    this.skew = this.connectedAt - Date.now()
+    if (this.agent.id && this.agent.schedules?.some(s => !s.paused)) {
+      this.timer = setInterval(() => this.tick(), 10_000)
+      this.tick()
+    }
+  }
+
+  tick(now = Date.now() + this.skew) {
+    this.agent.schedules.forEach((rule, index) => {
+      if (rule.paused || !this.me) return
+      const follow = this.followUps.get(index)
+      const at = follow?.due ?? dueAt(rule, now)
+      if (at == null || at > now || now - at >= 120_000 || this.attempted.get(index) === at) return
+      if (rule.dmUserId ? !this.agent.allowDms : !rule.channelId || (this.agent.channels && !this.agent.channels.includes(rule.channelId))) return
+      const dm = rule.dmUserId && [...this.conversations.values()].find(c => c.peer === rule.dmUserId)
+      const id = follow?.conversationId ?? rule.channelId ?? dm?.id ?? `dm:${rule.dmUserId}`
+      const conversation = this.conversations.get(id)
+      if (conversation?.archived || conversation?.e2ee || this.active.has(id) || !this.runner.take()) return
+      this.attempted.set(index, at)
+      const trigger = follow ? { conversationId: id, triggerSeq: follow.seq } : { scheduledAt: String(at) }
+      this.automate(id, { scheduleNumber: index + 1, ...trigger }, rule).catch(() => console.error('Scheduled action failed'))
+    })
+  }
+
+  armFollowUp({ conversationId, seq, createdAt }) {
+    const conversation = this.conversations.get(conversationId)
+    this.agent.schedules?.forEach((rule, index) => {
+      if (rule.paused || !rule.afterSilenceMinutes) return
+      const matches = rule.channelId ? rule.channelId === conversationId :
+        rule.dmUserId && conversation?.kind === 'DM' && rule.dmUserId === conversation.peer
+      if (!matches) return
+      this.followUps.set(index, { conversationId, seq, due: Number(createdAt) + rule.afterSilenceMinutes * 60_000 })
+    })
+  }
+
+  // Reserve before calling the model. No typing, partial output, handoffs or error messages for unsolicited turns.
+  async automate(id, action, rule, event) {
+    const abort = new AbortController()
+    this.active.set(id, { abort })
+    const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(115_000)])
+    try {
+      const { ok } = await this.request({ agentAction: action })
+      if (!ok || signal.aborted) return
+      let messages
+      if (event) {
+        this.cooldowns.set(id, Date.now() + this.agent.proactiveIntervalMinutes * 60_000)
+        messages = await context(this, event)
+        messages[0].content += '\nYou were not addressed. Only contribute if the latest message needs your help and you can add something specific. Otherwise stay silent.'
+      } else {
+        messages = [{ role: 'system', content: this.agent.system }]
+        if (rule.afterSilenceMinutes) {
+          const { events } = await this.request({ getHistory: { conversationId: id, limit: 1 } })
+          const last = events.events?.[0]
+          if (last?.seq !== action.triggerSeq || last.senderId !== this.me || !last.plain?.message?.content?.text ||
+              (this.agent.historySince && !(Number(last.createdAt) >= this.agent.historySince))) return
+          messages.push({ role: 'assistant', content: last.plain.message.content.text })
+        }
+        messages.push({ role: 'user', content: rule.prompt })
+      }
+      messages[0].content += '\nOutput only POST: followed by the finished message in the conversation language, or SKIP to stay silent if not useful or conditions are unmet. Never print a tool call.'
+      const agent = (event || rule?.afterSilenceMinutes) ? { ...this.agent, noTools: true, mcp: undefined, skills: new Map() } : this.agent
+      signal.throwIfAborted()
+      let output = ''
+      for await (const chunk of answer(agent, messages, signal, () => {})) {
+        output += chunk
+        if (Buffer.byteLength(output) > 16_384) return
+      }
+      const text = /^POST:\s*([\s\S]+)$/.exec(output.trim())?.[1].trim()
+      if (!text || /^(?:SKIP$|\/(?:browse|web_search)\s*\{)/i.test(text) || signal.aborted) return
+      await this.request({ agentAction: { ...action, text } })
+      if (event && !this.agent.replyInChannel) this.trackThread(id, event.seq)
+    } catch (error) {
+      if (!signal.aborted && !['RATE_LIMITED', 'FORBIDDEN', 'NOT_FOUND'].includes(error.cause)) throw error
+    } finally {
+      this.active.delete(id)
+      this.runner.running--
+    }
+  }
+
+  trackThread(id, root) {
+    this.threads.add(`${id}:${root}`)
+    if (this.threads.size > 256) this.threads.delete(this.threads.values().next().value)
   }
 
   // Only the sender can arm a single-use handoff. A handle in arbitrary bot output is never sufficient.
@@ -113,6 +216,7 @@ export class Session {
   }
 
   close() {
+    clearInterval(this.timer)
     for (const resolve of this.pending.values()) resolve(null)
     this.pending.clear()
     for (const job of this.active.values()) job.abort.abort('disconnected')
@@ -120,9 +224,10 @@ export class Session {
     this.me = undefined
   }
 
-  remember({ id, workspaceId, kind, archived, e2ee }) {
-    this.conversations.set(id, { id, workspaceId, kind, archived, e2ee })
-    if (archived) this.active.get(id)?.abort.abort('removed')
+  remember({ id, workspaceId, kind, archived, e2ee, memberIds }) {
+    const peer = kind === 'DM' ? memberIds?.find(uid => uid !== this.me) : undefined
+    this.conversations.set(id, { id, workspaceId, kind, archived, e2ee, peer })
+    if (archived || e2ee) this.active.get(id)?.abort.abort('removed')
   }
 
   frame(f) {
@@ -144,6 +249,9 @@ export class Session {
       if (job?.streamId === f.streamCancel.streamId) job.abort.abort('stop')
     }
     for (const event of f.events?.events ?? []) {
+      for (const [index, follow] of this.followUps) {
+        if (follow.conversationId === event.conversationId && BigInt(event.seq) > BigInt(follow.seq)) this.followUps.delete(index)
+      }
       this.receive(event).catch(() => console.error('Orbits event failed; check connection and membership'))
     }
   }
@@ -166,7 +274,15 @@ export class Session {
     }
     const conversation = this.conversations.get(id)
     const root = target(this.agent, this.me, conversation, event, this.threads.has(`${id}:${threadOf(message)}`))
-    if (!root || !this.me) return
+    if (!this.me) return
+    if (!root) {
+      if (!this.agent.id || conversation?.kind !== 'CHANNEL' || conversation.e2ee || conversation.archived || threadOf(message) !== '0' ||
+          message.content.mentions?.length || !this.agent.proactiveChannels?.includes(id) || !(this.agent.proactiveIntervalMinutes > 0) ||
+          (this.agent.channels && !this.agent.channels.includes(id)) || this.cooldowns.get(id) > Date.now() || this.active.has(id) || !this.runner.take()) return
+      return this.automate(id, { conversationId: id, triggerSeq: seq }, null, event)
+    }
+    const main = root === '0' && conversation.kind !== 'DM'
+    if (main && this.cooldowns.get(`mention:${id}`) > Date.now()) return
     if (this.active.has(id) || !this.runner.take()) {
       console.warn('Busy or rate limited; skipped event')
       return
@@ -187,11 +303,9 @@ export class Session {
       }
       const messages = await context(this, event)
       signal.throwIfAborted()
-      await this.reply(id, root, job.streamId, messages, signal, delegated, seq)
-      if (root !== '0' && !signal.aborted) {
-        this.threads.add(`${id}:${root}`)
-        if (this.threads.size > 256) this.threads.delete(this.threads.values().next().value)
-      }
+      const saved = await this.reply(id, root, job.streamId, messages, signal, delegated, seq)
+      if (root !== '0' && !signal.aborted) this.trackThread(id, root)
+      if (saved && !signal.aborted && !delegated) this.armFollowUp(saved)
     } finally {
       this.runner.running--
       this.active.delete(id)
@@ -201,8 +315,10 @@ export class Session {
   async reply(conversationId, threadRootSeq, streamId, messages, signal, delegated, seq) {
     const typing = kind => this.fire({ typing: { conversationId, threadRootSeq, kind } })
     await this.request({ streamStart: { conversationId, threadRootSeq, streamId, triggerSeq: this.agent.id ? seq : undefined } })
+    if (threadRootSeq === '0' && this.agent.replyIntervalSeconds && this.conversations.get(conversationId)?.kind !== 'DM')
+      this.cooldowns.set(`mention:${conversationId}`, Date.now() + this.agent.replyIntervalSeconds * 1000)
     typing('THINKING')
-    let text = '', sent = 0
+    let text = '', sent = 0, failed = false
     const ticker = setInterval(() => {
       if (sent === text.length || signal.aborted) return
       // At most 2048 UTF-16 units fit comfortably in the 8 KiB delta limit. Keep surrogate pairs together.
@@ -225,6 +341,7 @@ export class Session {
         text += chunk
       }
     } catch (error) {
+      failed = true
       if (signal.reason === 'stop') text = text.trim() || '(stopped)'
       else if (signal.reason === 'removed' || !this.me) return
       else {
@@ -240,7 +357,8 @@ export class Session {
     if (!delegated && !signal.aborted) this.handoff(content, conversationId, streamId)
     const final = { conversationId, clientMsgId: randomId(), plain: { message: { threadRootSeq, content } } }
     try {
-      await this.request({ streamEnd: { streamId, final } })
+      const { sendResult } = await this.request({ streamEnd: { streamId, final } })
+      if (!failed && !content.mentions && text.trim()) return sendResult
     } catch (error) {
       // A permitted peer may not have joined this channel. Keep the answer without delegating.
       if (!this.agent.id || !content.mentions || error.cause !== 'FORBIDDEN') throw error

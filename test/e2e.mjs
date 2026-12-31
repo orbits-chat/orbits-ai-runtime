@@ -35,7 +35,8 @@ const scout = !paired && await bot('scout')
 let botId = atlas?.bot?.user.id, scoutId = scout?.bot?.user.id
 const rpc = body => post('/v1/rpc', body, alice.token)
 const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
-const calls = []
+const calls = [], automationCalls = []
+let proactiveId, proactiveChannel
 const model = createServer(async (req, res) => {
   assert.equal(req.url, '/v1/chat/completions')
   assert.equal(req.headers.authorization, 'Bearer test-model')
@@ -43,10 +44,16 @@ const model = createServer(async (req, res) => {
   for await (const chunk of req) body += chunk
   const { messages, stream, model: id } = JSON.parse(body)
   assert.equal(stream, true)
-  calls.push(messages.map(m => m.content))
+  const automation = id === 'nova'
+  const history = messages.map(m => m.content)
+  if (automation) automationCalls.push(history)
+  else calls.push(history)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
-  if (messages.at(-1).content.includes('delegate')) {
+  if (automation) {
+    const task = history.at(-1)
+    delta(history[0].includes('POST:') ? `POST: ${task}` : `answer: ${task}`)
+  } else if (messages.at(-1).content.includes('delegate')) {
     delta(id === 'scout' ? '@atlas delegate done' : '@scout delegate please')
   } else {
     delta('안녕')
@@ -70,7 +77,8 @@ const client = new WebSocket('ws://orbits:8080/v1/ws', 'orbits.v1.json')
 const frames = []
 client.onmessage = m => frames.push(JSON.parse(m.data))
 const send = async (conversationId, text, threadRootSeq = '0') => {
-  const mentions = text.startsWith('@atlas') ? [{ userId: botId, offset: 0, length: 6 }] : []
+  const mentions = text.startsWith('@atlas') ? [{ userId: botId, offset: 0, length: 6 }] :
+    text.startsWith('@nova') ? [{ userId: proactiveId, offset: 0, length: 5 }] : []
   const r = await rpc({ send: { conversationId, clientMsgId: crypto.getRandomValues(new BigUint64Array(1))[0].toString(),
     plain: { message: { content: { text, mentions }, threadRootSeq } } } })
   return r.sendResult.seq
@@ -90,16 +98,54 @@ try {
     const registry = await fetch(origin + base + '/agents', { headers: { accept: 'application/json', authorization: `Bearer ${alice.token}` } }).then(r => r.json())
     const { id, publicKey } = registry.runners[0]
     const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), type: 'spki', format: 'der' })
-    async function add(handle, peer) {
+    async function add(handle, peer, options = {}) {
       const modelKey = publicEncrypt({ key, oaepHash: 'sha256', oaepLabel: Buffer.from(`orbits-agent-v1:model:${handle}:${modelUrl}`) }, Buffer.from('test-model')).toString('base64')
-      const agent = await post(base + '/agents', { handle, runnerId: id, model: handle, modelKey, modelUrl, peers: [peer], allChannels: true, allowDms: true }, alice.token)
+      const agent = await post(base + '/agents', { handle, runnerId: id, model: handle, modelKey, modelUrl, peers: peer ? [peer] : [], allChannels: true, allowDms: true, ...options }, alice.token)
       assert.ok(agent.user.isAgent)
       return agent.user.id
     }
     botId = await add('atlas', 'scout')
     scoutId = await add('scout', 'atlas')
+    proactiveChannel = (await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'briefings' } })).conversations.conversations[0].id
+    const startAt = String(Date.now() - 1000)
+    proactiveId = await add('nova', null, { allChannels: false, channelIds: [proactiveChannel], replyInChannel: true, replyIntervalSeconds: 60,
+      proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5, schedules: [
+        { channelId: proactiveChannel, startAt, prompt: 'daily', repeatMinutes: 1440 },
+        { dmHandle: 'alice', startAt, prompt: 'greeting' },
+        { dmHandle: 'alice', afterSilenceMinutes: 1, prompt: 'follow up' }
+      ] })
   }
   await until(() => frames.some(f => f.ready) && output.includes('connected as @atlas') && output.includes('connected as @scout'), 'authentication', 30_000)
+  if (paired) {
+    const automatic = text => frames.flatMap(f => f.events?.events ?? []).find(e => e.senderId === proactiveId && e.plain?.message?.content?.text === text)
+    const greeting = await until(() => automatic('greeting'), 'new agent-initiated DM', 30_000)
+    const daily = await until(() => automatic('daily'), 'scheduled channel post')
+    assert.equal(daily.conversationId, proactiveChannel)
+    assert.notEqual(greeting.conversationId, proactiveChannel)
+    assert.equal(greeting.seq, '1')
+    assert.equal(greeting.plain.message.streamId, undefined)
+    assert.ok(automationCalls.every(history => history.length === 2))
+    await sleep(100)
+    await send(proactiveChannel, '@nova hello')
+    const main = await until(() => automatic('answer: @nova hello'), 'main timeline mention')
+    assert.equal(main.plain.message.threadRootSeq, undefined)
+    assert.ok(main.plain.message.streamId)
+    await sleep(100)
+    await send(proactiveChannel, '@nova too soon')
+    await send(proactiveChannel, 'continue here')
+    const contribution = await until(() => automatic('continue here'), 'unmentioned continuation')
+    assert.equal(contribution.plain.message.threadRootSeq, undefined)
+    assert.equal(contribution.plain.message.streamId, undefined)
+    assert.ok(automationCalls.at(-1).includes('answer: @nova hello'))
+    await send(proactiveChannel, 'cooldown')
+    await send(greeting.conversationId, 'question')
+    await until(() => automatic('answer: question'), 'DM answer')
+    await until(() => automatic('follow up'), 'one quiet follow-up', 85_000)
+    assert.deepEqual(automationCalls.at(-1).slice(1), ['answer: question', 'follow up'])
+    assert.equal(automationCalls.length, 6)
+    console.log('PASS: automatic enrollment, first DM, scheduled post, main timeline context, participation, cooldowns and quiet follow-up')
+    frames.length = 0
+  }
   const dm = await create('DM')
   const channel = await create('CHANNEL')
   await send(dm, 'private')

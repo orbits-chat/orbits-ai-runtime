@@ -7,7 +7,7 @@ import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { config } from '../src/config.mjs'
 import { assigned } from '../src/paired.mjs'
-import { Runner, Session, target } from '../src/orbits.mjs'
+import { Runner, Session, target, dueAt } from '../src/orbits.mjs'
 import { answer } from '../src/model.mjs'
 
 const env = { ORBITS_TOKEN: 'bot', ORBITS_URL: 'https://orbits.example', LLM_BASE_URL: 'https://model.example/v1/', LLM_MODEL: 'test' }
@@ -93,6 +93,39 @@ test('channel policy, explicit mentions, participating threads, DM toggle, no ci
   assert.equal(target(agent, '5', channel, event, true), '1')
 })
 
+test('main replies keep only addressed top-level exchanges since connection; threads keep their root', async () => {
+  const session = new Session(null, '', { id: '1', system: 'prompt', replyInChannel: true }, new Runner())
+  session.ready({ id: '1', handle: 'atlas' }, '100')
+  session.remember({ id: '2', kind: 'CHANNEL' })
+  const message = (seq, text, addressed = true) => ({ conversationId: '2', seq, createdAt: String(90 + Number(seq)), senderId: '3',
+    plain: { message: { content: { text, mentions: addressed ? [{ userId: '1' }] : [] } } } })
+  const thread = message('12', 'thread')
+  thread.plain.message.threadRootSeq = '10'
+  const history = [message('9', 'too early'), message('10', '@atlas hello'), message('11', 'other', false), thread,
+    { ...message('13', 'yes', false), senderId: '1' }]
+  session.request = async op => ({ events: { events: op.getHistory ? history : [] } })
+  const replies = []
+  session.reply = async (_, root, _id, messages) => { replies.push([root, ...messages.map(m => m.content)]) }
+  await session.receive(message('14', 'no mention', false))
+  await session.receive(message('15', '@atlas again'))
+  await session.receive(thread)
+  assert.deepEqual(replies, [['0', 'prompt', '@atlas hello', 'yes', '@atlas again'], ['10', 'prompt', 'thread']])
+})
+
+test('scheduled slots are exact elapsed intervals with a two-minute grace, no offline backlog or paused runs', () => {
+  const rule = { startAt: '1000' }
+  assert.equal(dueAt(rule, 999), undefined)
+  assert.equal(dueAt(rule, 1000), 1000)
+  assert.equal(dueAt(rule, 121000), undefined)
+  assert.equal(dueAt({ ...rule, paused: true }, 1000), undefined)
+  assert.equal(dueAt({ ...rule, afterSilenceMinutes: 1 }, 1000), undefined)
+  assert.equal(dueAt({ ...rule, repeatMinutes: 10 }, 1000), undefined)
+  rule.repeatMinutes = 15
+  assert.equal(dueAt(rule, 901200), 901000)
+  assert.equal(dueAt(rule, 1801000), 1801000)
+  assert.equal(dueAt(rule, 2600000), undefined)
+})
+
 test('mutual peers only, no new handoff in DMs, blocked channels or unsolicited bot streams', async () => {
   const runner = new Runner()
   const a = new Session(null, '', { peers: ['b'] }, runner)
@@ -146,6 +179,87 @@ async function complete(agent) {
   for await (const chunk of answer(agent, [], AbortSignal.timeout(5000), () => {})) out += chunk
   return out
 }
+
+test('unmentioned participation requires a reservation, skips silently, respects the cutoff and disables tools', async t => {
+  const calls = []
+  const base = await fixture(t, (_req, res, body) => {
+    assert.equal(body.tools, undefined)
+    calls.push(body.input.map(m => m.content))
+    responses(res, { type: 'response.output_text.delta', delta: calls.length === 1 ? 'SKIP' : 'POST: Useful.' },
+      { type: 'response.completed', response: { output: [] } })
+  })
+  const agent = { id: '1', base, webSearch: true, system: 'prompt', skills: new Map([['a', 'secret']]), historySince: 120,
+    proactiveChannels: ['2'], proactiveIntervalMinutes: 10, channels: ['2'] }
+  const s = new Session(null, '', agent, new Runner())
+  s.ready({ id: '1', handle: 'atlas' }, '100')
+  s.remember({ id: '2', kind: 'CHANNEL' })
+  s.remember({ id: '3', kind: 'CHANNEL' })
+  const msg = (seq, createdAt, text) => ({ senderId: '4', conversationId: '2', seq, createdAt, plain: { message: { content: { text } } } })
+  const actions = []
+  s.request = async op => {
+    if (op.getHistory) return { events: { events: [msg('1', '110', 'private'), msg('2', '121', 'context')] } }
+    actions.push(op.agentAction)
+    if (op.agentAction.triggerSeq === '5') throw new Error('not human', { cause: 'FORBIDDEN' })
+    return { ok: {} }
+  }
+  await s.receive(msg('1', '110', 'private'))
+  await s.receive({ ...msg('3', '130', 'different'), conversationId: '3' })
+  const other = msg('4', '131', 'addressed to someone else')
+  other.plain.message.content.mentions = [{ userId: '8' }]
+  await s.receive(other)
+  await s.receive(msg('5', '132', 'bot'))
+  await s.receive(msg('6', '133', 'skip'))
+  await s.receive(msg('7', '134', 'too soon'))
+  assert.deepEqual(calls.map(m => m.slice(1)), [['context', 'skip']])
+  assert.deepEqual(actions.map(a => a.triggerSeq), ['5', '6'])
+  s.cooldowns.clear()
+  await s.receive(msg('8', '135', 'speak'))
+  assert.deepEqual(actions.at(-1), { conversationId: '2', triggerSeq: '8', text: 'Useful.' })
+  assert.ok(s.threads.has('2:8'))
+  assert.equal(s.runner.running, 0)
+})
+
+test('only the selected DM arms a follow-up, due slots run once and closing stops timers', async t => {
+  const calls = []
+  const base = await fixture(t, (_req, res, body) => {
+    calls.push(body.messages.slice(1).map(m => m.content))
+    stream(res, { content: 'POST: checking in' })
+  })
+  const schedules = [{ dmUserId: '4', prompt: 'ask', afterSilenceMinutes: 1 }, { channelId: '3', startAt: '60100', prompt: 'post' },
+    { channelId: '3', prompt: 'follow', afterSilenceMinutes: 1 }]
+  const s = new Session(null, '', { id: '1', allowDms: true, schedules, skills: new Map(), system: '', base }, new Runner())
+  const requests = []
+  const last = { seq: '8', senderId: '1', createdAt: '100', plain: { message: { content: { text: 'previous' } } } }
+  s.request = async op => {
+    if (op.getHistory) return { events: { events: [last] } }
+    requests.push(op.agentAction)
+    return { ok: {} }
+  }
+  s.ready({ id: '1', handle: 'atlas' }, '100')
+  t.after(() => s.close())
+  s.remember({ id: '2', kind: 'DM' })
+  s.armFollowUp({ conversationId: '2', ...last })
+  assert.equal(s.followUps.size, 0)
+  s.remember({ id: '2', kind: 'DM', memberIds: ['1', '5'] })
+  s.armFollowUp({ conversationId: '2', ...last })
+  assert.equal(s.followUps.size, 0)
+  s.remember({ id: '2', kind: 'DM', memberIds: ['1', '4'] })
+  s.armFollowUp({ conversationId: '2', ...last })
+  s.frame({ events: { events: [{ conversationId: '2', seq: '9' }] } })
+  assert.equal(s.followUps.size, 0)
+  s.armFollowUp({ conversationId: '2', ...last })
+  s.tick(60099)
+  assert.equal(requests.length, 0)
+  s.tick(60100)
+  for (let n = 0; n < 100 && s.runner.running; n++) await new Promise(resolve => setTimeout(resolve, 10))
+  s.tick(60200)
+  assert.equal(s.runner.running, 0)
+  assert.deepEqual(requests.slice(0, 2), [{ scheduleNumber: 1, conversationId: '2', triggerSeq: '8' }, { scheduleNumber: 2, scheduledAt: '60100' }])
+  assert.deepEqual(requests.map(r => r.text).filter(Boolean), ['checking in', 'checking in'])
+  assert.deepEqual(calls.sort(), [['post'], ['previous', 'ask']])
+  s.close()
+  assert.equal(s.me, undefined)
+})
 
 test('fake browser commands never leak into deltas or run, including split commands', async t => {
   const base = await fixture(t, (_req, res, body) => {

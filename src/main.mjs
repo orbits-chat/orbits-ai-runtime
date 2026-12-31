@@ -29,7 +29,7 @@ function connect(agent, label, signal, revoked, delay = 1000) {
         return
       }
       clearTimeout(handshake)
-      session.ready(ready.user)
+      session.ready(ready.user, ready.serverTime)
       delay = 1000
       ping = setInterval(() => session.request({ ping: {} }).catch(() => ws.close()), 30_000)
       console.log(`${label}: connected as @${ready.user.handle}`)
