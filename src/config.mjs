@@ -37,13 +37,17 @@ export function config(env) {
   check(orbits.pathname === '/', 'ORBITS_URL: use the server origin')
   const base = endpoint(env.LLM_BASE_URL, 'LLM_BASE_URL').href.replace(/\/$/, '')
   const key = secret('LLM_API_KEY', false)
+  const webSearch = env.OPENAI_WEB_SEARCH === 'true'
+  check(!webSearch || base === 'https://api.openai.com/v1', 'OPENAI_WEB_SEARCH requires the official OpenAI endpoint')
+  const historySince = env.HISTORY_SINCE ? Date.parse(env.HISTORY_SINCE) : undefined
+  check(historySince === undefined || (historySince > 0 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(env.HISTORY_SINCE)), 'HISTORY_SINCE (UTC timestamp)')
   if (env.RUNNER_MODE === 'paired') {
     check(!env.AGENTS_FILE && !env.ORBITS_TOKEN && !env.ORBITS_TOKEN_FILE, 'paired mode cannot use bot tokens or AGENTS_FILE')
     const mcp = env.MCP_URL && {
       url: endpoint(env.MCP_URL, 'MCP_URL'), token: secret('MCP_TOKEN', false),
       tools: new Set((env.MCP_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean))
     }
-    return { origin: orbits.origin, paired: { base, key, mcp, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
   }
   check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]
@@ -78,7 +82,7 @@ export function config(env) {
         typeof t === 'string' && /^[\w-]{1,64}$/.test(t) && t !== 'load_skill'), 'mcp.tools')
       mcp = { url: endpoint(url, 'mcp.url'), token: tokenEnv === undefined ? undefined : secret(tokenEnv), tools: new Set(tools) }
     }
-    return { token: secret(a.tokenEnv), base, key, model, system, channels: a.channels, allowDms: a.allowDms ?? true, peers, skills, mcp }
+    return { token: secret(a.tokenEnv), base, key, webSearch, historySince, model, system, channels: a.channels, allowDms: a.allowDms ?? true, peers, skills, mcp }
   })
   check(new Set(agents.map(a => a.token)).size === agents.length, 'duplicate bot token')
   return { origin: orbits.origin, agents }

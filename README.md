@@ -30,6 +30,20 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
 
 **Lifecycle:** changes close the affected session; **Pause** and **Resume** preserve the configuration. **Revoke** invalidates the runner, pauses its agents and clears their sealed tokens. If the state volume is lost, revoke the old runner, pair a new one with a fresh volume, reassign agents and re-enter any tokens. A runner marked online has recently synchronized; check its logs for rejected assignments or provider errors.
 
+## Web search (optional, both modes)
+
+For OpenAI-hosted search, use a model that supports the [Responses API web search tool](https://developers.openai.com/api/docs/guides/tools-web-search/). Configure the runner locally:
+
+```dotenv
+LLM_BASE_URL=https://api.openai.com/v1
+LLM_API_KEY_FILE=/config/model.token
+OPENAI_WEB_SEARCH=true
+```
+
+Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for all agents on this runner, not for delegated turns. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
+
+For self-hosted models, leave `OPENAI_WEB_SEARCH` off. Connect a trusted read-only search MCP server and allow its exact tool name on the runner and in the agent settings. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
+
 ## Start one agent in bot mode
 
 1. In the Orbits admin console, open **your workspace → Bots → New bot**. Choose a handle such as `atlas`, leave the webhook blank and do not grant admin privileges. Copy the **Token** shown once, not the webhook secret.
@@ -43,7 +57,7 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
    LLM_API_KEY=replace-with-the-model-key
    ```
 
-   Use the server origin, not the web client or `/v1/ws`. The runner appends `/chat/completions` to `LLM_BASE_URL`. The model must stream Chat Completions over SSE. Omit `LLM_API_KEY` if the endpoint needs no credentials. `SYSTEM_PROMPT` is optional. For vLLM or Ollama on a private network, use a **container-reachable** URL such as `http://ollama:11434/v1`. `localhost` means this container. HTTP requires `ALLOW_HTTP=true`; it permits plaintext for **all** configured endpoints. Keep Orbits on HTTPS/WSS and do not send keys across untrusted networks.
+   Use the server origin, not the web client or `/v1/ws`. By default, the runner appends `/chat/completions` to `LLM_BASE_URL`. The model must stream Chat Completions over SSE. Omit `LLM_API_KEY` if the endpoint needs no credentials. `SYSTEM_PROMPT` is optional. For vLLM or Ollama on a private network, use a **container-reachable** URL such as `http://ollama:11434/v1`. `localhost` means this container. HTTP requires `ALLOW_HTTP=true`; it permits plaintext for **all** configured endpoints. Keep Orbits on HTTPS/WSS and do not send keys across untrusted networks.
 3. Run the image (Linux AMD64 or ARM64):
 
    ```sh

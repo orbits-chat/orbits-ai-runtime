@@ -49,6 +49,35 @@ test('paired settings cannot redirect local credentials, enable new MCP tools or
   }
 })
 
+test('OpenAI search and provider cutover are operator settings, not workspace-controlled URLs', () => {
+  const settings = { ...env, OPENAI_WEB_SEARCH: 'true', HISTORY_SINCE: '2026-01-01T00:00:00Z' }
+  assert.throws(() => config(settings), /official OpenAI/)
+  settings.LLM_BASE_URL = 'https://api.openai.com/v1/'
+  assert.throws(() => config({ ...settings, HISTORY_SINCE: '1' }), /HISTORY_SINCE/)
+  assert.equal(config(settings).agents[0].webSearch, true)
+  const { paired } = config({ ...settings, RUNNER_MODE: 'paired', ORBITS_TOKEN: '' })
+  const item = { user: { isAgent: true, id: '1', handle: 'bot' }, revision: '3', spec: { handle: 'bot', model: 'test' } }
+  const agent = assigned(paired, { token: 'runner' }, item)
+  assert.ok(agent.webSearch)
+  assert.equal(agent.historySince, Date.parse(settings.HISTORY_SINCE))
+})
+
+test('old DM and thread events cannot cross a provider cutover, even on the first follow-up', async () => {
+  const session = new Session(null, '', { id: '1', historySince: 200, allowDms: true, system: 'prompt' }, new Runner())
+  session.ready({ id: '1', handle: 'agent' })
+  session.remember({ id: '3', kind: 'DM' })
+  const event = (seq, createdAt, text, threadRootSeq) => ({ conversationId: '3', senderId: '2', seq, createdAt,
+    plain: { message: { threadRootSeq, content: { text } } } })
+  const old = event('1', '199', 'old')
+  session.request = async () => ({ events: { events: [old, event('2', undefined, 'unknown'), event('3', '200', 'new')] } })
+  const turns = []
+  session.reply = async (_id, _root, _stream, messages) => { turns.push(messages.map(m => m.content)) }
+  await session.receive(old)
+  await session.receive(event('4', '210', 'DM'))
+  await session.receive(event('5', '211', 'thread', '1'))
+  assert.deepEqual(turns, [['prompt', 'new', 'DM'], ['prompt', 'new', 'thread']])
+})
+
 test('channel policy, explicit mentions, participating threads, DM toggle, no ciphertext/self replies', () => {
   const agent = { channels: ['7'], allowDms: false }
   const channel = { id: '7', kind: 'CHANNEL' }
@@ -118,6 +147,71 @@ async function complete(agent) {
   return out
 }
 
+test('fake browser commands never leak into deltas or run, including split commands', async t => {
+  const base = await fixture(t, (_req, res, body) => {
+    if (body.messages.length) return stream(res, { content: ' /br' }, { content: 'owse ' }, { content: '{"query":"test"}' })
+    stream(res, { content: '/br' }, { content: 'owser help' })
+  })
+  const agent = { base, skills: new Map() }
+  const parts = []
+  for await (const chunk of answer(agent, [{ role: 'user', content: '날씨' }], AbortSignal.timeout(5000), assert.fail)) parts.push(chunk)
+  assert.equal(parts.length, 1)
+  assert.match(parts[0], /^웹 검색/)
+  assert.equal(await complete(agent), '/browser help')
+})
+
+function responses(res, ...events) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' })
+  for (const event of events) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+  res.end()
+}
+
+test('Responses streams only answer text, reports hosted search, preserves citations and shares the local tool budget', async t => {
+  const search = { type: 'web_search_call', id: 'ws', status: 'completed' }
+  const reason = { type: 'reasoning', encrypted_content: 'opaque' }
+  const fn = { type: 'function_call', call_id: 'skill', name: 'load_skill', arguments: '{"name":"review"}' }
+  const base = await fixture(t, (req, res, body) => {
+    assert.equal(req.url, '/responses')
+    assert.equal(req.headers.authorization, 'Bearer test-key')
+    assert.equal(body.store, false)
+    assert.equal(body.stream, true)
+    assert.equal(body.tools[0].type, 'web_search')
+    assert.equal(body.tools[1].name, 'load_skill')
+    if (!body.input.length) {
+      assert.equal(body.max_tool_calls, 3)
+      return responses(res, { type: 'response.output_item.added', item: search },
+        { type: 'response.function_call_arguments.delta', delta: fn.arguments },
+        { type: 'response.completed', response: { output: [reason, search, fn] } })
+    }
+    assert.equal(body.max_tool_calls, 1)
+    assert.deepEqual(body.input, [reason, search, fn, { type: 'function_call_output', call_id: 'skill', output: 'Check facts' }])
+    const text = 'Today: https://weather.example/'
+    const annotations = ['https://weather.example/', 'https://source.example/', 'file:///secret'].map(url => ({ type: 'url_citation', url }))
+    responses(res, { type: 'response.output_text.delta', delta: text },
+      { type: 'response.completed', response: { output: [{ type: 'message', content: [{ text, annotations }] }] } })
+  })
+  const agent = { base, webSearch: true, key: 'test-key', skills: new Map([['review', 'Check facts']]) }
+  let out = '', count = 0
+  for await (const chunk of answer(agent, [], AbortSignal.timeout(5000), () => count++)) out += chunk
+  assert.equal(out, 'Today: https://weather.example/\nhttps://source.example/')
+  assert.equal(count, 2)
+})
+
+test('Responses rejects unapproved functions, excess searches, failure events and missing completion', async t => {
+  let events = []
+  const base = await fixture(t, (_req, res) => responses(res, ...events))
+  const agent = { base, webSearch: true, skills: new Map() }
+  const completed = output => ({ type: 'response.completed', response: { output } })
+  events = [completed([{ type: 'function_call', name: 'browse', call_id: 'fake', arguments: '{}' }])]
+  await assert.rejects(complete(agent), /Tool not allowed/)
+  events = [completed(Array(4).fill({ type: 'web_search_call' }))]
+  await assert.rejects(complete(agent), /Tool limit/)
+  events = [{ type: 'response.failed', response: { error: { message: 'secret' } } }]
+  await assert.rejects(complete(agent), { message: 'Model stream failed' })
+  events = [{ type: 'response.output_text.delta', delta: 'partial' }]
+  await assert.rejects(complete(agent), /Incomplete model stream/)
+})
+
 test('skill file loads by exact name only; fragmented SSE tool arguments assemble correctly', async t => {
   const base = await fixture(t, (_req, res, body) => {
     assert.equal(body.tools[0].function.name, 'load_skill')
@@ -152,6 +246,15 @@ test('MCP discovery intersects explicit allowlist with read-only tools and keeps
   const mcp = { url: new URL(base + '/mcp'), token: 'mcp-test', tools: new Set(['read', 'write']) }
   assert.equal(await complete({ base, key: 'model-test', skills: new Map(), mcp }), 'result')
   assert.deepEqual(calls, ['read'])
+})
+
+test('after three tool calls the model gets a final answer turn without tools', async t => {
+  const base = await fixture(t, (_req, res, body) => {
+    if (body.messages.length < 6) return stream(res, call('load_skill'))
+    assert.equal(body.tools, undefined)
+    stream(res, { content: 'Done' })
+  })
+  assert.equal(await complete({ base, skills: new Map([['review', 'Review']]) }), 'Done')
 })
 
 test('reject invented tools and repeated tool loops, never return upstream response bodies', async t => {

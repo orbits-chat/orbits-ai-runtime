@@ -46,6 +46,7 @@ async function context(session, event) {
   const edits = new Map()
   let bytes = 0
   for (const e of [...history, event].reverse()) {
+    if (session.agent.historySince && !(Number(e.createdAt) >= session.agent.historySince)) continue
     const change = e.plain?.edit ?? e.plain?.delete
     if (change && !edits.has(change.targetSeq)) edits.set(change.targetSeq, change.content?.text ?? '')
     const text = edits.get(e.seq) ?? e.plain?.message?.content?.text
@@ -151,6 +152,7 @@ export class Session {
     const { conversationId: id, senderId, seq } = event
     const message = event.plain?.message
     if (!message?.content?.text || senderId === this.me || this.seen.has(`${id}:${seq}`)) return
+    if (this.agent.historySince && !(Number(event.createdAt) >= this.agent.historySince)) return
     const delegated = this.handoffs.delete(`${id}:${senderId}:${message.streamId}`)
     if (message.streamId && !(delegated && message.content.mentions?.some(m => m.userId === this.me))) return
     this.seen.add(`${id}:${seq}`)
@@ -212,7 +214,7 @@ export class Session {
     try {
       signal.throwIfAborted()
       let bytes = 0
-      const agent = delegated ? { ...this.agent, mcp: undefined } : this.agent
+      const agent = delegated ? { ...this.agent, mcp: undefined, webSearch: false } : this.agent
       for await (const chunk of answer(agent, messages, signal, () => typing('TOOL_USE'))) {
         bytes += Buffer.byteLength(chunk)
         if (bytes > 16_000) {

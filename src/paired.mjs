@@ -47,7 +47,7 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
     mcp = { url: local.mcp.url, tools: new Set(spec.tools), token: open('mcp', spec.mcpUrl, spec.mcpKey, local.mcp.token) }
   }
   return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '',
-    base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), mcp,
+    base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), webSearch: local.webSearch, historySince: local.historySince, mcp,
     skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
     channels: spec.allChannels ? undefined : (spec.channelIds ?? []), allowDms: Boolean(spec.allowDms) }
 }
