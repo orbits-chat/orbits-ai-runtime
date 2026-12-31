@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { readFileSync, statSync } from 'node:fs'
+import { builtinNames } from './builtins.mjs'
 
 function check(ok, field) {
   if (!ok) throw new Error(`Invalid or missing ${field}`)
@@ -47,6 +48,18 @@ export function config(env) {
       url: endpoint(env.MCP_URL, 'MCP_URL'), token: secret('MCP_TOKEN', false),
       tools: new Set((env.MCP_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean))
     }
+    const builtins = new Map()
+    if (env.BUILTIN_TOOLS_FILE) {
+      let grants
+      try { grants = JSON.parse(read(env.BUILTIN_TOOLS_FILE, 'BUILTIN_TOOLS_FILE')) }
+      catch { throw new Error('Cannot read BUILTIN_TOOLS_FILE (regular JSON file, max 256 KiB)') }
+      check(grants && typeof grants === 'object' && !Array.isArray(grants), 'BUILTIN_TOOLS_FILE')
+      for (const [id, names] of Object.entries(grants)) {
+        check(/^[1-9]\d*$/.test(id) && Array.isArray(names) && names.every(n => builtinNames.includes(n)) &&
+          new Set(names).size === names.length, 'built-in agent ID or tool names')
+        builtins.set(id, names)
+      }
+    }
     const rest = new Map()
     if (env.REST_ENDPOINTS_FILE) {
       let grants
@@ -64,7 +77,7 @@ export function config(env) {
         rest.set(url, { query: new Set(query), apiKeyHeader: !!grant.apiKeyHeader, token: grant.tokenEnv === undefined ? undefined : secret(grant.tokenEnv) })
       }
     }
-    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, rest, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, rest, builtins, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
   }
   check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]

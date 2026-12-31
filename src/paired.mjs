@@ -46,7 +46,15 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
         !spec.tools.every(name => local.mcp.tools.has(name))) throw new Error('MCP endpoint or tool not approved')
     mcp = { url: local.mcp.url, tools: new Set(spec.tools), token: open('mcp', spec.mcpUrl, spec.mcpKey, local.mcp.token) }
   }
+  const grants = local.builtins.get(user.id) ?? []
+  const enabled = spec.builtins === undefined ? grants : (spec.builtins?.enabled ?? [])
+  if (!Array.isArray(enabled)) throw new Error('Invalid built-in tools')
+  const builtins = grants.filter(name => enabled.includes(name))
   const names = new Set(['load_skill', 'web_search', ...(spec.tools ?? [])])
+  for (const name of builtins) {
+    if (names.has(name)) throw new Error('Duplicate tool name')
+    names.add(name)
+  }
   if ((spec.restTools?.length ?? 0) > 8) throw new Error('Too many REST tools')
   const rest = (spec.restTools ?? []).map(({ name, description, url, query = [], apiKeyHeader = false, key }) => {
     const endpoint = new URL(url).href
@@ -62,7 +70,7 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
     if (credential && /[\r\n]/.test(credential)) throw new Error('Invalid REST credential')
     return { name, description, url: endpoint, query, apiKeyHeader, token: credential }
   })
-  return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest,
+  return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest, builtins,
     base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), webSearch: local.webSearch, historySince: local.historySince, mcp,
     skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
     replyInChannel: Boolean(spec.replyInChannel), replyIntervalSeconds: spec.replyIntervalSeconds ?? 0,

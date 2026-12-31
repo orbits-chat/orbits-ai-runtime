@@ -1,0 +1,29 @@
+# Opt in with COMPOSE_FILE=compose.yaml:compose.sandbox.yaml in .env (Linux).
+services:
+  runner:
+    depends_on:
+      sandbox: { condition: service_healthy }
+    volumes: ["tool-socket:/exchange:ro"]
+  sandbox:
+    image: ${SANDBOX_IMAGE:-ghcr.io/orbits-chat/orbits-ai-runtime:sandbox-edge}
+    network_mode: none
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    memswap_limit: 256m
+    pids_limit: 8
+    cpus: 1
+    restart: on-failure:3
+    volumes: ["tool-socket:/exchange"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,nodev,size=1m,mode=1777"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/exchange/tools.sock"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 10s
+      timeout: 2s
+      retries: 3
+volumes:
+  tool-socket:

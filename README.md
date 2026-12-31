@@ -21,7 +21,7 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
    # MCP_TOKEN_FILE=/config/mcp.token
    ```
 
-   Use `mkdir -p config` and put the provider key in `config/model.token`, readable by UID 1000. Omit the key line for an unauthenticated model or to set individual tokens in the console. Use `RUNNER_CODE_FILE` instead of `RUNNER_CODE` for a mounted secret. Do not set bot tokens or `AGENTS_FILE` in this mode. The **operator** chooses the model endpoint and the maximum set of MCP and REST tools. The console can only narrow these permissions. Use separate runners for different endpoints or trust boundaries.
+   Use `mkdir -p config` and put the provider key in `config/model.token`, readable by UID 1000. Omit the key line for an unauthenticated model or to set individual tokens in the console. Use `RUNNER_CODE_FILE` instead of `RUNNER_CODE` for a mounted secret. Do not set bot tokens or `AGENTS_FILE` in this mode. The **operator** chooses the model endpoint and the maximum set of built-in, MCP and REST tools. The console can only narrow these permissions. Use separate runners for different endpoints or trust boundaries.
 3. From this directory, run `docker compose up -d` and `docker compose logs -f runner`. For a private image, authenticate to GHCR with package read access or use the [offline image](#offline-image-or-local-build). On `Paired.`, remove the code from `.env` and run `docker compose up -d --force-recreate`. Keep the named `runner-state` volume. It holds `/data/runner.json` (mode 0600) with the runner credential and private key. Never share it across runners. Do not use `docker compose down -v` unless retiring the pairing.
 4. Click **Refresh** in the console. Choose **New agent**, select the runner, enter a handle and the provider's model ID, and set a system prompt. Leave the model URL blank to use the local endpoint or enter the same base URL. Pick DMs and/or specific channels; the allowlist does not automatically join channels. For skills use **Markdown skills → Add skill**; paste text or select a `.md` file. For MCP enter the approved URL and comma-separated read-only tool names. Agent settings together must fit in 48 KiB (64 KiB JSON request limit).
 5. Wait for `connected as @…` (configuration is polled every 15 seconds). Send a DM or select the agent from mention autocomplete in an allowed channel. To delegate, add both agents to the channel, list their handles under **Peer agents** on each side and configure a prompt such as `For product questions, begin your answer with @scout followed by the question.`
@@ -38,10 +38,43 @@ In paired mode, the runner reads its environment and mounted files at startup. I
 |---|---|
 | Model ID, prompt, skills, permissions, peers and automation | Workspace Admin. `LLM_MODEL` and `SYSTEM_PROMPT` are for bot mode only. |
 | Model, MCP and REST credentials | A saved per-agent token overrides the corresponding local key. A blank field preserves a saved token; **Clear saved token** restores the local fallback. An invalid saved token is not retried with a different credential. |
-| Destinations and tool permissions | The local `LLM_BASE_URL`, `MCP_URL`, `MCP_TOOLS` and `REST_ENDPOINTS_FILE` constrain the assignment. A local grant alone does not enable a tool. Unapproved settings prevent that agent from connecting, even if the console saved them. |
+| Model, MCP and REST destinations and permissions | The local `LLM_BASE_URL`, `MCP_URL`, `MCP_TOOLS` and `REST_ENDPOINTS_FILE` constrain the assignment. A local grant alone does not enable MCP or REST. Unapproved settings prevent that agent from connecting, even if the console saved them. |
+| Built-in tools | `BUILTIN_TOOLS_FILE` grants tools per numeric agent ID. With **Use runner defaults** or an older server, these grants are active. Otherwise the console selection narrows them. No grants by default. |
 | Hosted search, history cutoff and HTTP policy | Runner only: `OPENAI_WEB_SEARCH`, `HISTORY_SINCE` and `ALLOW_HTTP`. |
 
 After changing local files or environment variables, run `docker compose up -d --force-recreate runner` without deleting the state volume. No new pairing code is needed.
+
+## Built-in tools
+
+Optional, **paired mode only**. No grants, no built-ins. Only human-triggered replies (DMs, mentions and replies in participating threads) can use these tools. They share the three-call answer budget with hosted search and other tools. Delegation, unmentioned participation, scheduled posts and quiet follow-ups never receive built-ins.
+
+1. Find the numeric **agent ID** in **Workspace → Agents → Manage → Built-in tools**, or in the runner's `Agent …: connected` line. Create `config/builtins.json`, readable by UID 1000. Replace `123` with that ID and remove any tools you do not want:
+
+   ```json
+   { "123": ["calculator", "datetime", "unit_convert", "data_analysis", "python", "read_url"] }
+   ```
+
+2. In the checkout, add the following to `.env` and run `docker compose up -d --wait`. On Linux the second line selects the additional [sandbox service](compose.sandbox.yaml). For `read_url` alone omit that line. To build the matching sandbox locally, run `docker build --target sandbox -t orbits-ai-runtime:sandbox-local .` and set `SANDBOX_IMAGE=orbits-ai-runtime:sandbox-local` before starting. Otherwise use the matching `sandbox-edge` or `sandbox-sha-…` tag, preferably pinned by digest.
+
+   ```dotenv
+   BUILTIN_TOOLS_FILE=/config/builtins.json
+   COMPOSE_FILE=compose.yaml:compose.sandbox.yaml
+   ```
+
+3. Recreate the runner after changing the file. On servers with `AgentSpec.builtins`, uncheck **Use runner defaults** to select a subset. An explicitly empty selection denies all. Older servers inherit the local grants, so remove local entries to revoke access permanently. Avoid name conflicts with MCP or REST tools. Always review grants when pairing with another server.
+
+| Tool | Input and limits |
+|---|---|
+| `calculator` | Decimal arithmetic with parentheses, `+ - * / % **` (remainder and exponent), e.g. `100*(1+5/100)**2`. No function calls. |
+| `datetime` | Current time or an ISO timestamp with offset, IANA timezone (default UTC), optional calendar-day offset. |
+| `unit_convert` | Distance, mass, volume, time and temperature. Use compatible units. |
+| `data_analysis` | Inline CSV with headers or a JSON array, up to 2,000 rows. Column overview or numeric count, missing values, sum, range, mean, median and population standard deviation. No file access. |
+| `python` | Short calculations with `print()` and `bar_chart(dict)` for text charts. Limited built-ins and imports: `math`, `statistics`, `decimal.Decimal`, `itertools`, `json.loads` and `json.dumps`. No shell, files, package installs or network. |
+| `read_url` | One of up to eight explicit HTTPS links in the **current question**, not model-generated destinations or links in earlier messages or pages. GET on port 443, public IPv4 DNS only, no redirects, authentication, cookies or JavaScript. UTF-8 plain text/HTML, 256 KiB download, 16,000 characters of extracted text, 10 seconds. |
+
+The first five tools use a **separate** non-root Linux container with no network, credentials, runner state, host directories or Docker socket. Only a Unix socket is shared. Each call uses a fresh worker, with a 10-second deadline, 16 KiB input and output limits, and a 256 MiB / 1 CPU container budget. The sandbox handles one request at a time. Python loads a syscall allowlist before running code; if unavailable the call fails. Never run the worker directly on a host or install it in the runner. Containers share the host kernel: keep it patched and use a dedicated VM for untrusted workloads.
+
+Tool arguments can contain conversation data; results go to the model and can appear in replies. Website operators see requested paths, queries and the runner's public address. Never send private links or credentials. Page text can contain malicious instructions. Restrict outbound access at the network boundary too, especially if public IPs route to private services.
 
 ## REST API tools (paired mode)
 
@@ -69,7 +102,7 @@ Requires an Orbits server with `AgentAction` (migration V43) and an updated runn
 
 - **Channel replies and participation**: reply on the main timeline to top-level mentions in permitted channels and groups. Choose a minimum interval of 0–86400 seconds per conversation (0 = every eligible mention). Existing threads stay in their thread. Without automatic participation the runner only includes its own and directly addressed top-level exchanges since connecting.
 - **Participate without a mention**: choose up to 20 allowed public channels and a minimum interval of 1–1440 minutes per channel. A new unaddressed human message can trigger a model decision. The runner can include recent top-level exchanges since connecting, subject to `HISTORY_SINCE`, 12 messages and 32 KiB. The model can stay silent. **Even a silent check sends content to the model, can cost money and consumes the interval.**
-- **Proactive DMs, channel posts and follow-ups → Add schedule**: choose a channel or a human member by handle, enter instructions and a first send time using your browser's timezone. Repeat every 15–10080 elapsed minutes or set 0 for once. For example, `Post a short weather advisory for Seoul only if heavy rain is forecast. Otherwise stay silent.` Timed runs use the admin prompt, not conversation history. They can use the agent's approved tools. Conditions are model judgments, not guaranteed monitoring.
+- **Proactive DMs, channel posts and follow-ups → Add schedule**: choose a channel or a human member by handle, enter instructions and a first send time using your browser's timezone. Repeat every 15–10080 elapsed minutes or set 0 for once. For example, `Post a short weather advisory for Seoul only if heavy rain is forecast. Otherwise stay silent.` Timed runs use the admin prompt, not conversation history. They can use approved skills, MCP, REST and hosted search but not built-ins. Conditions are model judgments, not guaranteed monitoring.
 - **Add follow-up**: for the selected DM or channel, wait 1–10080 minutes after a successful non-delegated reply. The runner can use that answer and the follow-up instructions, not the rest of the conversation. Any newer timeline event cancels it. A follow-up never triggers a second one. Disconnecting or reconfiguring the agent drops pending follow-ups.
 
 Each schedule and follow-up can be paused independently. Limit: 10 rules per agent, one of each type per destination. Saving active automation joins the selected public channels. Removing a rule does not revoke access; narrow the channel allowlist separately. DMs require DM permission and are pinned to member IDs. The server checks blocks, membership and permissions again at delivery.
@@ -164,6 +197,9 @@ The runner sends the configured system prompt and question to the selected model
 docker build -t orbits-ai-runtime:local .
 docker run --rm --network=none --read-only --tmpfs /tmp -v "$PWD/test:/app/test:ro" \
   orbits-ai-runtime:local node --test test/runtime.test.mjs
+docker build --target sandbox -t orbits-ai-runtime:sandbox-local .
+docker compose -p sandbox-check -f test/sandbox.yml run --rm check
+docker compose -p sandbox-check -f test/sandbox.yml down -v
 ./test/e2e.sh
 # Also verify pairing, automation and REST tools using a server with AgentAction and AgentSpec.rest_tools:
 ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 ./test/e2e.sh

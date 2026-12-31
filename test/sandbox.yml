@@ -1,0 +1,14 @@
+services:
+  sandbox:
+    extends: { file: ../compose.sandbox.yaml, service: sandbox }
+    image: orbits-ai-runtime:sandbox-local
+  check:
+    image: ${TEST_RUNTIME_IMAGE:-orbits-ai-runtime:local}
+    depends_on:
+      sandbox: { condition: service_healthy }
+    network_mode: none
+    read_only: true
+    volumes: ["./:/app/test:ro", "tool-socket:/exchange:ro"]
+    command: [node, --test, test/sandbox.mjs]
+volumes:
+  tool-socket:

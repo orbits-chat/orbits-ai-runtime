@@ -24,7 +24,7 @@ services:
       postgres: { condition: service_healthy }
       s3: { condition: service_started }
   e2e:
-    image: orbits-ai-runtime:local
+    image: ${TEST_RUNTIME_IMAGE:-orbits-ai-runtime:local}
     depends_on: [orbits]
     environment:
       PAIRED: ${PAIRED:-0}

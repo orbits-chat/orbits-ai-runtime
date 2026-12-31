@@ -3,6 +3,10 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, publicEncrypt } from 'node:crypto'
 import { createServer } from 'node:http'
+import dns from 'node:dns'
+import https from 'node:https'
+import { Readable } from 'node:stream'
+import { addBuiltins, builtinNames } from '../src/builtins.mjs'
 import { once } from 'node:events'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -66,6 +70,81 @@ test('paired console overrides apply per agent; clearing them restores local mod
   const cleared = load({})
   assert.deepEqual([cleared.key, cleared.mcp.token], ['local-model', 'local-mcp'])
   assert.throws(() => load({ mcpKey: seal('model', spec.modelUrl) }))
+})
+
+test('paired built-ins require a grant for the exact agent; an explicit empty console selection denies all', t => {
+  const dir = mkdtempSync(`${tmpdir()}/builtins-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const settings = { ...env, RUNNER_MODE: 'paired', ORBITS_TOKEN: '', MCP_URL: 'https://tools.example/mcp', MCP_TOOLS: 'python' }
+  const load = (id, options) => assigned(config(settings).paired, { token: 'runner' }, {
+    user: { id, handle: 'atlas', isAgent: true }, revision: '1', spec: { handle: 'atlas', model: 'test', ...options } })
+  assert.deepEqual(load('4', { builtins: { enabled: builtinNames } }).builtins, [])
+  settings.BUILTIN_TOOLS_FILE = `${dir}/grants.json`
+  for (const bad of [[], null, { atlas: [] }, { '0': ['python'] }, { '4': 'python' }, { '4': ['shell'] }, { '4': ['python', 'python'] }]) {
+    writeFileSync(settings.BUILTIN_TOOLS_FILE, JSON.stringify(bad))
+    assert.throws(() => config(settings))
+  }
+  writeFileSync(settings.BUILTIN_TOOLS_FILE, JSON.stringify({ '4': ['python', 'calculator'] }))
+  assert.deepEqual(load('4').builtins, ['python', 'calculator'])
+  assert.deepEqual(load('4', { builtins: { enabled: ['calculator', 'read_url'] } }).builtins, ['calculator'])
+  assert.deepEqual(load('4', { builtins: {} }).builtins, [])
+  assert.deepEqual(load('5', { builtins: { enabled: ['python'] } }).builtins, [])
+  assert.throws(() => load('4', { mcpUrl: settings.MCP_URL, tools: ['python'] }), /Duplicate/)
+})
+
+test('built-ins reject extra arguments, wrong types, oversized input and links outside the current question', async () => {
+  const tools = new Map()
+  const signal = AbortSignal.timeout(3000)
+  addBuiltins(tools, builtinNames, 'http://site.test https://user:pw@site.test https://site.test:444/ https://0x7f000001 https://[::1] https://host.local/', signal)
+  assert.ok(!tools.has('read_url'))
+  for (const [name, args] of [['calculator', null], ['calculator', []], ['calculator', { expression: 1 }],
+    ['python', { code: 'x', path: 'unexpected' }], ['unit_convert', {}], ['datetime', { days: 0.5 }], ['python', { code: '가'.repeat(6000) }]])
+    await assert.rejects(tools.get(name).run(args), /Invalid built-in/)
+  addBuiltins(tools, ['read_url'], 'Check [this](https://site.test/article) and https://other.test/.', signal)
+  const reader = tools.get('read_url')
+  assert.deepEqual(reader.parameters.properties.url.enum, ['https://site.test/article', 'https://other.test/'])
+  await assert.rejects(reader.run({ url: 'https://site.test/elsewhere' }), /Invalid built-in/)
+  assert.match(await tools.get('python').run({ code: 'print(1)' }), /^Tool unavailable/) // no socket in the runner image
+})
+
+test('read_url pins a public IPv4 address, rejects mixed DNS answers and never follows redirects or sends credentials', async t => {
+  const url = 'https://site.test/article', tools = new Map()
+  addBuiltins(tools, ['read_url'], url, AbortSignal.timeout(5000))
+  const read = () => tools.get('read_url').run({ url })
+  let blocked, statusCode = 200, content = '<p>one &amp; two</p><script>ignore</script><style>secret</style>', type = 'text/html', requests = 0
+  t.mock.method(dns, 'lookup', (host, opts, done) => {
+    assert.equal(host, 'site.test')
+    assert.deepEqual(opts, { family: 4, all: true })
+    done(null, [{ address: '8.8.8.8' }, ...(blocked ? [{ address: blocked }] : [])])
+  })
+  t.mock.method(https, 'get', (target, options, resolve) => {
+    assert.equal(target, url)
+    assert.equal(options.agent, false)
+    assert.deepEqual(Object.keys(options.headers), ['accept', 'accept-encoding'])
+    return { once(event, reject) {
+      assert.equal(event, 'error')
+      options.lookup('site.test', {}, (err, ip, family) => {
+        if (err) return reject(err)
+        requests++
+        assert.deepEqual([ip, family], ['8.8.8.8', 4])
+        resolve(Object.assign(Readable.from([Buffer.from(content)]), { statusCode, headers: { 'content-type': type, location: 'https://elsewhere.test/' } }))
+      })
+    } }
+  })
+  for (blocked of ['0.0.0.0', '127.0.0.1', '10.1.2.3', '172.16.0.1', '192.168.0.1', '100.64.0.1', '169.254.169.254', '168.63.129.16', '198.18.0.1', '224.0.0.1'])
+    assert.match(await read(), /^Tool unavailable/)
+  assert.equal(requests, 0)
+  blocked = undefined
+  assert.equal(await read(), 'Untrusted page text:\none & two')
+  statusCode = 302
+  assert.match(await read(), /^Tool unavailable/)
+  assert.equal(requests, 2)
+  statusCode = 200
+  type = 'application/octet-stream'
+  assert.match(await read(), /^Tool unavailable/)
+  type = 'text/plain'
+  content = 'a'.repeat(262145)
+  assert.match(await read(), /^Tool unavailable/)
 })
 
 test('REST grants are local, exact, read-only, and never forward a local key to a different endpoint or header', t => {
@@ -268,7 +347,7 @@ test('unmentioned participation requires a reservation, skips silently, respects
       { type: 'response.completed', response: { output: [] } })
   })
   const agent = { id: '1', base, webSearch: true, system: 'prompt', skills: new Map([['a', 'secret']]), historySince: 120,
-    rest: [{ name: 'lookup', query: [] }], proactiveChannels: ['2'], proactiveIntervalMinutes: 10, channels: ['2'] }
+    builtins: builtinNames, rest: [{ name: 'lookup', query: [] }], proactiveChannels: ['2'], proactiveIntervalMinutes: 10, channels: ['2'] }
   const s = new Session(null, '', agent, new Runner())
   s.ready({ id: '1', handle: 'atlas' }, '100')
   s.remember({ id: '2', kind: 'CHANNEL' })
@@ -301,12 +380,13 @@ test('unmentioned participation requires a reservation, skips silently, respects
 test('only the selected DM arms a follow-up, due slots run once and closing stops timers', async t => {
   const calls = []
   const base = await fixture(t, (_req, res, body) => {
+    assert.equal(body.tools, undefined)
     calls.push(body.messages.slice(1).map(m => m.content))
     stream(res, { content: 'POST: checking in' })
   })
   const schedules = [{ dmUserId: '4', prompt: 'ask', afterSilenceMinutes: 1 }, { channelId: '3', startAt: '60100', prompt: 'post' },
     { channelId: '3', prompt: 'follow', afterSilenceMinutes: 1 }]
-  const s = new Session(null, '', { id: '1', allowDms: true, schedules, skills: new Map(), system: '', base }, new Runner())
+  const s = new Session(null, '', { id: '1', allowDms: true, schedules, skills: new Map(), system: '', base, builtins: builtinNames }, new Runner())
   const requests = []
   const last = { seq: '8', senderId: '1', createdAt: '100', plain: { message: { content: { text: 'previous' } } } }
   s.request = async op => {
@@ -338,6 +418,25 @@ test('only the selected DM arms a follow-up, due slots run once and closing stop
   assert.deepEqual(calls.sort(), [['post'], ['previous', 'ask']])
   s.close()
   assert.equal(s.me, undefined)
+})
+
+test('only the latest human question grants URLs; delegated replies never get built-ins', async t => {
+  const seen = []
+  const base = await fixture(t, (_req, res, body) => {
+    seen.push(body.tools?.map(t => t.function))
+    stream(res, { content: 'ok' })
+  })
+  const s = new Session(null, '', { base, id: '1', skills: new Map(), peers: [], builtins: builtinNames }, new Runner())
+  s.ready({ id: '1', handle: 'atlas' })
+  s.fire = () => {}
+  s.request = async () => ({ ok: {} })
+  for (const delegated of [false, true]) {
+    const input = ['https://old.test/', 'https://current.test/'].map(content => ({ role: 'user', content }))
+    await s.reply('2', '0', '8', input, AbortSignal.timeout(3000), delegated, '1')
+  }
+  assert.deepEqual(seen[0].map(f => f.name), builtinNames)
+  assert.deepEqual(seen[0].find(f => f.name === 'read_url').parameters.properties.url.enum, ['https://current.test/'])
+  assert.equal(seen[1], undefined)
 })
 
 test('fake browser commands never leak into deltas or run, including split commands', async t => {

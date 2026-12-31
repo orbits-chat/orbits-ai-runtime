@@ -4,3 +4,5 @@
 !LICENSE
 !src/
 !src/*.mjs
+!sandbox/
+!sandbox/*.py
