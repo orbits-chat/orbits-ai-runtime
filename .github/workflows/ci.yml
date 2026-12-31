@@ -34,8 +34,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { target: runner, flavor: '' }
-          - { target: sandbox, flavor: 'prefix=sandbox-,onlatest=true' }
+          - { target: runner, flavor: '', sha_prefix: 'sha-' }
+          - { target: sandbox, flavor: 'prefix=sandbox-,onlatest=true', sha_prefix: 'sandbox-sha-' }
     permissions:
       contents: read
       packages: write
@@ -58,7 +58,7 @@ jobs:
           tags: |
             type=edge,branch=main
             type=semver,pattern={{version}}
-            type=sha,format=short
+            type=sha,format=short,prefix=${{ matrix.sha_prefix }}
       - uses: docker/build-push-action@v6
         with:
           context: .
