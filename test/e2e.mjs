@@ -2,6 +2,7 @@
 // Runs only in the disposable Compose stack. Use the actual image command and a fake streaming model.
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
+import { writeFileSync } from 'node:fs'
 import { spawn } from 'node:child_process'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { once } from 'node:events'
@@ -37,12 +38,22 @@ const rpc = body => post('/v1/rpc', body, alice.token)
 const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
 const calls = [], automationCalls = []
 let proactiveId, proactiveChannel
+let lookups = 0
 const model = createServer(async (req, res) => {
+  if (req.method === 'GET') {
+    assert.equal(req.url, '/v1/issue?id=A%26B')
+    assert.equal(req.headers['x-api-key'], 'console-test')
+    assert.equal(req.headers.authorization, undefined)
+    lookups++
+    return res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ready"}')
+  }
   assert.equal(req.url, '/v1/chat/completions')
   assert.equal(req.headers.authorization, 'Bearer test-model')
   let body = ''
   for await (const chunk of req) body += chunk
-  const { messages, stream, model: id } = JSON.parse(body)
+  const { messages, stream, model: id, tools } = JSON.parse(body)
+  assert.ok(!body.includes('console-test') && !body.includes('local-test'))
+  if (id === 'scout') assert.equal(tools, undefined) // delegated turns have no REST access
   assert.equal(stream, true)
   const automation = id === 'nova'
   const history = messages.map(m => m.content)
@@ -50,7 +61,14 @@ const model = createServer(async (req, res) => {
   else calls.push(history)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
-  if (automation) {
+  if (messages.at(-1).role === 'tool') {
+    delta(JSON.parse(messages.at(-1).content).status)
+  } else if (history.at(-1) === 'lookup') {
+    assert.equal(tools[0].function.name, 'issue_status')
+    const fn = { name: 'issue_status', arguments: JSON.stringify({ id: 'A&B' }) }
+    const call = { index: 0, id: 'issue', function: fn }
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n\n`)
+  } else if (automation) {
     const task = history.at(-1)
     delta(history[0].includes('POST:') ? `POST: ${task}` : `answer: ${task}`)
   } else if (messages.at(-1).content.includes('delegate')) {
@@ -65,7 +83,10 @@ const model = createServer(async (req, res) => {
 model.listen(0, '127.0.0.1')
 await once(model, 'listening')
 const modelUrl = `http://127.0.0.1:${model.address().port}/v1`
+const restUrl = `${modelUrl}/issue`
+if (paired) writeFileSync('/tmp/endpoints.json', JSON.stringify([{ url: restUrl, query: ['id'], tokenEnv: 'ISSUE_KEY', apiKeyHeader: true }]))
 const mode = paired ? {
+  REST_ENDPOINTS_FILE: '/tmp/endpoints.json', ISSUE_KEY: 'local-test',
   RUNNER_MODE: 'paired', RUNNER_STATE_FILE: '/tmp/runner.json',
   RUNNER_CODE: (await post(`${base}/agent-runners`, { name: 'e2e' }, alice.token)).code
 } : { AGENTS_FILE: 'test/agents.json', ATLAS_TOKEN: atlas.token, SCOUT_TOKEN: scout.token, LLM_MODEL: 'fake', LLM_API_KEY: 'test-model' }
@@ -100,7 +121,11 @@ try {
     const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), type: 'spki', format: 'der' })
     async function add(handle, peer, options = {}) {
       const modelKey = publicEncrypt({ key, oaepHash: 'sha256', oaepLabel: Buffer.from(`orbits-agent-v1:model:${handle}:${modelUrl}`) }, Buffer.from('test-model')).toString('base64')
-      const agent = await post(base + '/agents', { handle, runnerId: id, model: handle, modelKey, modelUrl, peers: peer ? [peer] : [], allChannels: true, allowDms: true, ...options }, alice.token)
+      const label = `orbits-agent-v1:rest:issue_status:key:${handle}:${restUrl}`
+      const sealed = publicEncrypt({ key, oaepHash: 'sha256', oaepLabel: Buffer.from(label) }, Buffer.from('console-test')).toString('base64')
+      const restTools = [{ name: 'issue_status', description: 'Check issue status', url: restUrl, query: ['id'], key: sealed, apiKeyHeader: true }]
+      const agent = await post(base + '/agents', { handle, runnerId: id, model: handle, modelKey, modelUrl, restTools,
+        peers: peer ? [peer] : [], allChannels: true, allowDms: true, ...options }, alice.token)
       assert.ok(agent.user.isAgent)
       return agent.user.id
     }
@@ -177,6 +202,10 @@ try {
     const question = await send(id, '@atlas delegate')
     await reply(id, question, '@scout delegate please')
     assert.equal(calls.length, 7)
+    await send(dm, 'lookup')
+    await reply(dm, '0', 'ready')
+    assert.equal(lookups, 1)
+    console.log('PASS: REST lookup with console key overriding the local fallback, encoded query and no handoff tool access')
   }
   console.log(`PASS: ${paired ? 'paired agents with sealed keys' : 'legacy bots'}, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff`)
 } finally {

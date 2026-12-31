@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { generateKeyPairSync, publicEncrypt } from 'node:crypto'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
@@ -47,6 +48,48 @@ test('paired settings cannot redirect local credentials, enable new MCP tools or
     { mcpUrl: 'https://other.example', tools: ['read'] }, { modelKey: 'not-a-token' }, { paused: true }]) {
     assert.throws(() => load(spec))
   }
+})
+
+test('paired console overrides apply per agent; clearing them restores local model and MCP credentials', () => {
+  const { paired } = config({ ...env, RUNNER_MODE: 'paired', ORBITS_TOKEN: '', LLM_API_KEY: 'local-model',
+    MCP_URL: 'https://tools.example/mcp', MCP_TOOLS: 'read,other', MCP_TOKEN: 'local-mcp' })
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072 })
+  const seal = (kind, url) => publicEncrypt({ key: publicKey, oaepHash: 'sha256',
+    oaepLabel: Buffer.from(`orbits-agent-v1:${kind}:atlas:${url}`) }, Buffer.from(`console-${kind}`)).toString('base64')
+  const spec = { handle: 'atlas', model: 'admin-model', systemPrompt: 'admin-prompt', modelUrl: paired.base,
+    mcpUrl: paired.mcp.url.href, tools: ['read'] }
+  const load = overrides => assigned(paired, { token: 'runner', privateKey }, { user: { id: '1', isAgent: true, handle: 'atlas' },
+    revision: '1', spec: { ...spec, ...overrides } })
+  const agent = load({ modelKey: seal('model', spec.modelUrl), mcpKey: seal('mcp', spec.mcpUrl) })
+  assert.deepEqual([agent.model, agent.system, agent.key, agent.mcp.token], ['admin-model', 'admin-prompt', 'console-model', 'console-mcp'])
+  assert.deepEqual([...agent.mcp.tools], ['read'])
+  const cleared = load({})
+  assert.deepEqual([cleared.key, cleared.mcp.token], ['local-model', 'local-mcp'])
+  assert.throws(() => load({ mcpKey: seal('model', spec.modelUrl) }))
+})
+
+test('REST grants are local, exact, read-only, and never forward a local key to a different endpoint or header', t => {
+  const dir = mkdtempSync(`${tmpdir()}/rest-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const file = `${dir}/approved.json`
+  const settings = { ...env, RUNNER_MODE: 'paired', ORBITS_TOKEN: '', REST_ENDPOINTS_FILE: file, ISSUE_KEY: 'local-test' }
+  const url = 'https://api.example.test/issue'
+  const tool = { name: 'issue', description: 'Issue state', url, query: ['id'] }
+  const load = (...restTools) => assigned(config(settings).paired, { token: 'runner' }, {
+    user: { id: '1', isAgent: true, handle: 'atlas' }, revision: '1', spec: { handle: 'atlas', model: 'test', restTools } })
+  for (const grant of [{ url: 'http://api.example.test' }, { url: url + '?key=secret' }, { url, method: 'POST' },
+    { url, query: ['a&b'] }, { url, query: null }, { url, token: 'literal' }]) {
+    writeFileSync(file, JSON.stringify([grant]))
+    assert.throws(() => config(settings))
+  }
+  writeFileSync(file, JSON.stringify([{ url, query: ['id'], tokenEnv: 'ISSUE_KEY' }]))
+  assert.equal(load(tool).rest[0].token, 'local-test')
+  assert.deepEqual(load().rest, [])
+  for (const change of [{ url: url + '/other' }, { url: url + '?id=1' }, { apiKeyHeader: true }, { query: ['unknown'] },
+    { query: [] }, { name: 'load_skill' }, { name: 'web_search' }, { key: 'invalid' }]) assert.throws(() => load({ ...tool, ...change }))
+  assert.throws(() => load(tool, tool))
+  delete settings.REST_ENDPOINTS_FILE
+  assert.throws(() => load(tool), /not approved/)
 })
 
 test('OpenAI search and provider cutover are operator settings, not workspace-controlled URLs', () => {
@@ -158,6 +201,7 @@ test('one budget covers all sessions; no queue when full', () => {
 
 async function fixture(t, handle) {
   const server = createServer(async (req, res) => {
+    if (req.method === 'GET') return handle(req, res)
     if (req.method !== 'POST') return res.writeHead(405).end()
     let body = ''
     for await (const part of req) body += part
@@ -180,6 +224,40 @@ async function complete(agent) {
   return out
 }
 
+test('REST lookups in Responses encode values, reject redirects and oversized or credential-bearing output, and never expose auth', async t => {
+  let mode = 'ok', count = 0, args = { q: 'a&b=1' }
+  const base = await fixture(t, (req, res, body) => {
+    if (req.method === 'GET') {
+      count++
+      assert.equal(req.url, '/search?q=a%26b%3D1')
+      assert.equal(req.headers.authorization, 'Bearer service-test')
+      assert.equal(req.headers['x-api-key'], undefined)
+      if (mode === 'redirect') return res.writeHead(302, { location: '/other' }).end()
+      if (mode === 'failure') return res.writeHead(403).end('private provider response')
+      if (mode === 'html') return res.writeHead(200, { 'content-type': 'text/html' }).end('private')
+      const result = mode === 'large' ? 'x'.repeat(16_384) : mode === 'echo' ? 'service-test' : 'found'
+      return res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' }).end(JSON.stringify({ result }))
+    }
+    assert.equal(req.url, '/responses')
+    assert.equal(req.headers.authorization, 'Bearer model-test')
+    assert.ok(!JSON.stringify(body).includes('service-test'))
+    if (body.input.length) {
+      assert.equal(body.input.at(-1).output, '{"result":"found"}')
+      return responses(res, { type: 'response.output_text.delta', delta: 'done' }, { type: 'response.completed', response: { output: [] } })
+    }
+    assert.deepEqual(body.tools[1].parameters.required, ['q'])
+    const call = { type: 'function_call', call_id: 'x', name: 'lookup', arguments: JSON.stringify(args) }
+    responses(res, { type: 'response.completed', response: { output: [call] } })
+  })
+  const rest = [{ url: base + '/search', query: ['q'], name: 'lookup', description: 'Lookup', token: 'service-test' }]
+  const agent = { rest, base, skills: new Map(), key: 'model-test', webSearch: true }
+  assert.equal(await complete(agent), 'done')
+  for (mode of ['redirect', 'failure', 'large', 'html', 'echo']) await assert.rejects(complete(agent), { message: 'REST lookup failed' })
+  for (args of [{}, { q: 'x', url: 'extra' }, { other: 'x' }, { q: ' ' }, { q: 1 }, { q: 'x'.repeat(513) }])
+    await assert.rejects(complete(agent), /Invalid REST argument/)
+  assert.equal(count, 6)
+})
+
 test('unmentioned participation requires a reservation, skips silently, respects the cutoff and disables tools', async t => {
   const calls = []
   const base = await fixture(t, (_req, res, body) => {
@@ -189,7 +267,7 @@ test('unmentioned participation requires a reservation, skips silently, respects
       { type: 'response.completed', response: { output: [] } })
   })
   const agent = { id: '1', base, webSearch: true, system: 'prompt', skills: new Map([['a', 'secret']]), historySince: 120,
-    proactiveChannels: ['2'], proactiveIntervalMinutes: 10, channels: ['2'] }
+    rest: [{ name: 'lookup', query: [] }], proactiveChannels: ['2'], proactiveIntervalMinutes: 10, channels: ['2'] }
   const s = new Session(null, '', agent, new Runner())
   s.ready({ id: '1', handle: 'atlas' }, '100')
   s.remember({ id: '2', kind: 'CHANNEL' })
@@ -343,6 +421,7 @@ test('MCP discovery intersects explicit allowlist with read-only tools and keeps
   const base = await fixture(t, (req, res, body) => {
     if (req.url === '/mcp') {
       assert.equal(req.headers.authorization, 'Bearer mcp-test')
+      if (req.method === 'GET') return res.writeHead(405).end() // No standalone MCP event stream.
       const { id, method, params } = body
       const send = result => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id, result }))
       if (method === 'initialize') return send({ protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } })

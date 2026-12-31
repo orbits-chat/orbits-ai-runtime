@@ -46,7 +46,23 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
         !spec.tools.every(name => local.mcp.tools.has(name))) throw new Error('MCP endpoint or tool not approved')
     mcp = { url: local.mcp.url, tools: new Set(spec.tools), token: open('mcp', spec.mcpUrl, spec.mcpKey, local.mcp.token) }
   }
-  return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '',
+  const names = new Set(['load_skill', 'web_search', ...(spec.tools ?? [])])
+  if ((spec.restTools?.length ?? 0) > 8) throw new Error('Too many REST tools')
+  const rest = (spec.restTools ?? []).map(({ name, description, url, query = [], apiKeyHeader = false, key }) => {
+    const endpoint = new URL(url).href
+    const approved = local.rest.get(endpoint)
+    if (!approved || typeof name !== 'string' || !/^[\w-]{1,64}$/.test(name) || names.has(name) ||
+        typeof description !== 'string' || !description.trim() || description.length > 512 ||
+        !Array.isArray(query) || query.length !== approved.query.size || new Set(query).size !== query.length ||
+        !query.every(q => approved.query.has(q)) || typeof apiKeyHeader !== 'boolean' ||
+        (!key && approved.token && apiKeyHeader !== approved.apiKeyHeader)) throw new Error('REST tool not approved')
+    names.add(name)
+    const purpose = `rest:${name}:${apiKeyHeader ? 'key' : 'bearer'}`
+    const credential = open(purpose, url, key, approved.token)
+    if (credential && /[\r\n]/.test(credential)) throw new Error('Invalid REST credential')
+    return { name, description, url: endpoint, query, apiKeyHeader, token: credential }
+  })
+  return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest,
     base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), webSearch: local.webSearch, historySince: local.historySince, mcp,
     skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
     replyInChannel: Boolean(spec.replyInChannel), replyIntervalSeconds: spec.replyIntervalSeconds ?? 0,

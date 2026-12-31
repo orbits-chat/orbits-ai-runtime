@@ -47,7 +47,24 @@ export function config(env) {
       url: endpoint(env.MCP_URL, 'MCP_URL'), token: secret('MCP_TOKEN', false),
       tools: new Set((env.MCP_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean))
     }
-    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+    const rest = new Map()
+    if (env.REST_ENDPOINTS_FILE) {
+      let grants
+      try { grants = JSON.parse(read(env.REST_ENDPOINTS_FILE, 'REST_ENDPOINTS_FILE')) }
+      catch { throw new Error('Cannot read REST_ENDPOINTS_FILE (regular JSON file, max 256 KiB)') }
+      check(Array.isArray(grants) && grants.length <= 80, 'REST_ENDPOINTS_FILE')
+      for (const grant of grants) {
+        keys(grant, ['url', 'query', 'tokenEnv', 'apiKeyHeader'], 'REST endpoint fields')
+        check(typeof grant.url === 'string' && grant.url.length <= 2048, 'REST URL')
+        const url = endpoint(grant.url, 'REST endpoint').href
+        const { query = [] } = grant
+        check(!rest.has(url) && !/[?#]/.test(url) && Array.isArray(query) && query.length <= 8 && new Set(query).size === query.length &&
+          query.every(q => typeof q === 'string' && /^[A-Za-z][\w.-]{0,63}$/.test(q)), 'REST URL or query names')
+        check(grant.apiKeyHeader === undefined || typeof grant.apiKeyHeader === 'boolean', 'REST apiKeyHeader')
+        rest.set(url, { query: new Set(query), apiKeyHeader: !!grant.apiKeyHeader, token: grant.tokenEnv === undefined ? undefined : secret(grant.tokenEnv) })
+      }
+    }
+    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, rest, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
   }
   check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]

@@ -157,7 +157,7 @@ export class Session {
         messages.push({ role: 'user', content: rule.prompt })
       }
       messages[0].content += '\nOutput only POST: followed by the finished message in the conversation language, or SKIP to stay silent if not useful or conditions are unmet. Never print a tool call.'
-      const agent = (event || rule?.afterSilenceMinutes) ? { ...this.agent, noTools: true, mcp: undefined, skills: new Map() } : this.agent
+      const agent = (event || rule?.afterSilenceMinutes) ? { ...this.agent, noTools: true, mcp: undefined, rest: [], skills: new Map() } : this.agent
       signal.throwIfAborted()
       let output = ''
       for await (const chunk of answer(agent, messages, signal, () => {})) {
@@ -330,7 +330,7 @@ export class Session {
     try {
       signal.throwIfAborted()
       let bytes = 0
-      const agent = delegated ? { ...this.agent, mcp: undefined, webSearch: false } : this.agent
+      const agent = delegated ? { ...this.agent, mcp: undefined, rest: [], webSearch: false } : this.agent
       for await (const chunk of answer(agent, messages, signal, () => typing('TOOL_USE'))) {
         bytes += Buffer.byteLength(chunk)
         if (bytes > 16_000) {

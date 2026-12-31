@@ -6,14 +6,56 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 const bearer = token => token ? { authorization: `Bearer ${token}` } : {}
 const maxCalls = 3
 
+// The model controls only the values of the declared query parameters, never the request target or headers.
+async function restGet(tool, args, signal) {
+  if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).length !== tool.query.length)
+    throw new Error('Invalid REST arguments')
+  const url = new URL(tool.url)
+  for (const name of tool.query) {
+    if (!Object.hasOwn(args, name) || typeof args[name] !== 'string' || !args[name].trim() || Buffer.byteLength(args[name]) > 512)
+      throw new Error('Invalid REST argument')
+    url.searchParams.set(name, args[name])
+  }
+  const auth = tool.apiKeyHeader && tool.token ? { 'x-api-key': tool.token } : bearer(tool.token)
+  try {
+    const res = await fetch(url, { headers: { accept: 'application/json', ...auth }, redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) })
+    if (!res.ok || !/^application\/(?:[\w.+-]+\+)?json(?:\s*;|$)/i.test(res.headers.get('content-type') ?? '')) {
+      await res.body?.cancel()
+      throw new Error()
+    }
+    const chunks = []
+    let bytes = 0
+    for await (const chunk of res.body) {
+      bytes += chunk.length
+      if (bytes > 16_384) throw new Error()
+      chunks.push(chunk)
+    }
+    const json = JSON.stringify(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+    if (tool.token && json.includes(JSON.stringify(tool.token).slice(1, -1))) throw new Error()
+    return json
+  } catch {
+    // Never pass an error body, request URL or provider exception to the model or logs.
+    throw new Error('REST lookup failed')
+  }
+}
+
 // Tool definitions and dispatch use the very same per-request allowlist. Never use model input as a path or URL.
-async function toolsFor({ skills, mcp }, signal, client, transport) {
+async function toolsFor({ skills, mcp, rest = [] }, signal, client, transport) {
   const tools = new Map()
   if (skills.size) tools.set('load_skill', {
     description: 'Read one of your assigned Markdown instructions.',
     parameters: { type: 'object', properties: { name: { type: 'string', enum: [...skills.keys()] } }, required: ['name'], additionalProperties: false },
     run: ({ name }) => skills.get(name) ?? 'No such assigned skill.'
   })
+  for (const tool of rest) {
+    const properties = Object.fromEntries(tool.query.map(q => [q, { type: 'string' }]))
+    tools.set(tool.name, {
+      description: tool.description,
+      parameters: { type: 'object', properties, required: tool.query, additionalProperties: false },
+      run: args => restGet(tool, args, signal)
+    })
+  }
   if (!mcp) return tools
   const options = { signal, timeout: 10_000 }
   await client.connect(transport, options)

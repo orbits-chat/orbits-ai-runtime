@@ -21,7 +21,7 @@ jobs:
         run: ./test/e2e.sh
         env:
           PAIRED: '1'
-          ORBITS_TEST_IMAGE: ghcr.io/orbits-chat/orbits:sha-897336f
+          ORBITS_TEST_IMAGE: ghcr.io/orbits-chat/orbits:sha-6b39075
   image:
     needs: test
     if: github.event_name == 'push'
