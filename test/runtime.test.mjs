@@ -112,12 +112,13 @@ test('old DM and thread events cannot cross a provider cutover, even on the firs
   const event = (seq, createdAt, text, threadRootSeq) => ({ conversationId: '3', senderId: '2', seq, createdAt,
     plain: { message: { threadRootSeq, content: { text } } } })
   const old = event('1', '199', 'old')
-  session.request = async () => ({ events: { events: [old, event('2', undefined, 'unknown'), event('3', '200', 'new')] } })
+  const placeholder = { ...event('3', '200', '(no answer)'), senderId: '1' }
+  session.request = async () => ({ events: { events: [old, event('2', undefined, 'unknown'), placeholder, event('4', '201', 'new')] } })
   const turns = []
   session.reply = async (_id, _root, _stream, messages) => { turns.push(messages.map(m => m.content)) }
   await session.receive(old)
-  await session.receive(event('4', '210', 'DM'))
-  await session.receive(event('5', '211', 'thread', '1'))
+  await session.receive(event('5', '210', 'DM'))
+  await session.receive(event('6', '211', 'thread', '1'))
   assert.deepEqual(turns, [['prompt', 'new', 'DM'], ['prompt', 'new', 'thread']])
 })
 
@@ -387,6 +388,66 @@ test('Responses streams only answer text, reports hosted search, preserves citat
   for await (const chunk of answer(agent, [], AbortSignal.timeout(5000), () => count++)) out += chunk
   assert.equal(out, 'Today: https://weather.example/\nhttps://source.example/')
   assert.equal(count, 2)
+})
+
+test('Responses recovers completed text or refusal once without exposing reasoning or duplicating deltas', async t => {
+  let events
+  const base = await fixture(t, (_req, res) => responses(res, ...events))
+  const agent = { base, webSearch: true, skills: new Map() }
+  const completed = (...output) => ({ type: 'response.completed', response: { output } })
+  const message = (...content) => ({ type: 'message', role: 'assistant', content })
+  const text = '검색 결과입니다.'
+  const done = { type: 'response.output_text.done', text }
+  const delta = { type: 'response.output_text.delta', delta: text }
+  const result = completed({ type: 'reasoning', content: [{ text: 'private' }] }, { type: 'web_search_call' },
+    message({ type: 'output_text', text, annotations: [{ type: 'url_citation', url: 'https://example.test/' }] }))
+  for (events of [[result], [done, result], [delta, done, result], [{ ...delta, delta: '검색' }, result]])
+    assert.equal(await complete(agent), text + '\nhttps://example.test/')
+  events = [done, completed()]
+  assert.equal(await complete(agent), text)
+  events = [completed(message({ type: 'refusal', refusal: 'Not available.' }))]
+  assert.equal(await complete(agent), 'Not available.')
+  events = [completed(message({ type: 'output_text', text: '/browse {"query":"test"}' }))]
+  assert.equal(await complete(agent), 'I could not verify this with a live web search.')
+  events = [done]
+  await assert.rejects(complete(agent), /Incomplete model stream/)
+})
+
+test('empty channel replies never become model history or arm follow-ups; human text is preserved', async t => {
+  const inputs = []
+  const base = await fixture(t, (_req, res, body) => {
+    inputs.push(body.input.map(m => m.content))
+    const text = [undefined, '(no answer)', '정상 답변'][inputs.length - 1]
+    const output = text ? [{ type: 'message', content: [{ type: 'output_text', text }] }] : [{ type: 'web_search_call' }]
+    responses(res, { type: 'response.completed', response: { output } })
+  })
+  const agent = { id: '1', base, webSearch: true, system: '', skills: new Map(), peers: [], replyInChannel: true,
+    proactiveChannels: ['2'], schedules: [{ channelId: '2', afterSilenceMinutes: 1, prompt: 'follow up' }] }
+  const s = new Session(null, '', agent, new Runner())
+  s.ready({ id: '1', handle: 'atlas' }, '100')
+  t.after(() => s.close())
+  s.remember({ id: '2', kind: 'CHANNEL' })
+  const history = []
+  const message = (senderId, text) => ({ senderId, conversationId: '2', seq: String(history.length + 1), createdAt: '110',
+    plain: { message: { content: { text, mentions: senderId === '1' ? [] : [{ userId: '1' }] } } } })
+  history.push(message('1', '(no answer)'))
+  history.push(message('3', '(no answer)'))
+  s.fire = () => {}
+  s.request = async op => {
+    if (op.getHistory) return { events: { events: history.slice(0, -1) } }
+    if (op.streamStart) return { ok: {} }
+    const saved = message('1', op.streamEnd.final.plain.message.content.text)
+    history.push(saved)
+    return { sendResult: saved }
+  }
+  for (const question of ['첫 질문', '두 번째', '다시']) {
+    history.push(message('3', question))
+    await s.receive(history.at(-1))
+    assert.notEqual(history.at(-1).plain.message.content.text, '(no answer)')
+    assert.equal(s.followUps.size, question === '다시' ? 1 : 0)
+  }
+  assert.deepEqual(inputs.at(-1), ['', '(no answer)', '첫 질문', '두 번째', '다시'])
+  assert.equal(history.at(-1).plain.message.content.text, '정상 답변')
 })
 
 test('Responses rejects unapproved functions, excess searches, failure events and missing completion', async t => {

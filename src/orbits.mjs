@@ -4,6 +4,9 @@ import { answer } from './model.mjs'
 
 const randomId = () => crypto.getRandomValues(new BigUint64Array(1))[0].toString()
 const threadOf = message => message.threadRootSeq ?? '0'
+const emptyReply = 'The model returned no text. Please try again.'
+const emptyReplyKo = '모델에서 답변을 받지 못했습니다. 다시 시도해 주세요.'
+const missingAnswer = text => !text?.trim() || ['(no answer)', emptyReply, emptyReplyKo].includes(text.trim())
 
 export class Runner {
   online = new Map()
@@ -67,7 +70,7 @@ async function context(session, event) {
     const change = e.plain?.edit ?? e.plain?.delete
     if (change && !edits.has(change.targetSeq)) edits.set(change.targetSeq, change.content?.text ?? '')
     const text = edits.get(e.seq) ?? e.plain?.message?.content?.text
-    if (!text) continue
+    if (!text || (e.senderId === session.me && missingAnswer(text))) continue
     bytes += Buffer.byteLength(text)
     if (bytes > 32_768 || messages.length >= 12) break
     messages.unshift({ role: e.senderId === session.me ? 'assistant' : 'user', content: text })
@@ -150,7 +153,7 @@ export class Session {
         if (rule.afterSilenceMinutes) {
           const { events } = await this.request({ getHistory: { conversationId: id, limit: 1 } })
           const last = events.events?.[0]
-          if (last?.seq !== action.triggerSeq || last.senderId !== this.me || !last.plain?.message?.content?.text ||
+          if (last?.seq !== action.triggerSeq || last.senderId !== this.me || missingAnswer(last.plain?.message?.content?.text) ||
               (this.agent.historySince && !(Number(last.createdAt) >= this.agent.historySince))) return
           messages.push({ role: 'assistant', content: last.plain.message.content.text })
         }
@@ -165,7 +168,7 @@ export class Session {
         if (Buffer.byteLength(output) > 16_384) return
       }
       const text = /^POST:\s*([\s\S]+)$/.exec(output.trim())?.[1].trim()
-      if (!text || /^(?:SKIP$|\/(?:browse|web_search)\s*\{)/i.test(text) || signal.aborted) return
+      if (missingAnswer(text) || /^(?:SKIP$|\/(?:browse|web_search)\s*\{)/i.test(text) || signal.aborted) return
       await this.request({ agentAction: { ...action, text } })
       if (event && !this.agent.replyInChannel) this.trackThread(id, event.seq)
     } catch (error) {
@@ -320,7 +323,7 @@ export class Session {
     typing('THINKING')
     let text = '', sent = 0, failed = false
     const ticker = setInterval(() => {
-      if (sent === text.length || signal.aborted) return
+      if (sent === text.length || signal.aborted || (!sent && '(no answer)'.startsWith(text.trim()))) return
       // At most 2048 UTF-16 units fit comfortably in the 8 KiB delta limit. Keep surrogate pairs together.
       let end = Math.min(sent + 2048, text.length)
       if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--
@@ -353,12 +356,17 @@ export class Session {
       clearInterval(ticker)
       typing('STOPPED')
     }
-    const content = { text: text.trim() || '(no answer)' }
-    if (!delegated && !signal.aborted) this.handoff(content, conversationId, streamId)
+    if (missingAnswer(text)) {
+      failed = true
+      console.warn(text.trim() ? 'Model returned a placeholder' : 'Model returned no visible text')
+      text = /[가-힣]/.test(messages.findLast(m => m.role === 'user')?.content) ? emptyReplyKo : emptyReply
+    }
+    const content = { text: text.trim() }
+    if (!failed && !delegated && !signal.aborted) this.handoff(content, conversationId, streamId)
     const final = { conversationId, clientMsgId: randomId(), plain: { message: { threadRootSeq, content } } }
     try {
       const { sendResult } = await this.request({ streamEnd: { streamId, final } })
-      if (!failed && !content.mentions && text.trim()) return sendResult
+      if (!failed && !content.mentions) return sendResult
     } catch (error) {
       // A permitted peer may not have joined this channel. Keep the answer without delegating.
       if (!this.agent.id || !content.mentions || error.cause !== 'FORBIDDEN') throw error
