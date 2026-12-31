@@ -192,7 +192,8 @@ test('old DM and thread events cannot cross a provider cutover, even on the firs
     plain: { message: { threadRootSeq, content: { text } } } })
   const old = event('1', '199', 'old')
   const placeholder = { ...event('3', '200', '(no answer)'), senderId: '1' }
-  session.request = async () => ({ events: { events: [old, event('2', undefined, 'unknown'), placeholder, event('4', '201', 'new')] } })
+  session.request = async ({ getThread }) => ({ events: { events: [old, event('2', undefined, 'unknown'), placeholder,
+    event('4', '201', 'new', getThread?.rootSeq)] } })
   const turns = []
   session.reply = async (_id, _root, _stream, messages) => { turns.push(messages.map(m => m.content)) }
   await session.receive(old)
@@ -228,11 +229,16 @@ test('main replies keep only addressed top-level exchanges since connection; thr
     { ...message('13', 'yes', false), senderId: '1' }]
   session.request = async op => ({ events: { events: op.getHistory ? history : [] } })
   const replies = []
-  session.reply = async (_, root, _id, messages) => { replies.push([root, ...messages.map(m => m.content)]) }
+  session.reply = async (_, root, _id, messages) => {
+    assert.ok(messages[0].content.startsWith('prompt'))
+    replies.push([root, ...messages.slice(1).map(m => m.content)])
+  }
   await session.receive(message('14', 'no mention', false))
-  await session.receive(message('15', '@atlas again'))
+  const quoted = message('15', '@atlas again')
+  quoted.plain.message.replyToSeq = '11'
+  await session.receive(quoted)
   await session.receive(thread)
-  assert.deepEqual(replies, [['0', 'prompt', '@atlas hello', 'yes', '@atlas again'], ['10', 'prompt', 'thread']])
+  assert.deepEqual(replies, [['0', '[#1 P1]\n@atlas hello', '[#2 @atlas]\nyes', '[#3 P1]\n@atlas again'], ['10', '[#1 P1]\nthread']])
 })
 
 test('scheduled slots are exact elapsed intervals with a two-minute grace, no offline backlog or paused runs', () => {
@@ -268,6 +274,220 @@ test('mutual peers only, no new handoff in DMs, blocked channels or unsolicited 
   assert.equal(content.mentions, undefined)
   await b.receive({ conversationId: '3', seq: '8', senderId: '1', plain: { message: { content, streamId: '99' } } })
   assert.equal(runner.running, 0)
+})
+
+function channelPair(base) {
+  const runner = new Runner()
+  return ['atlas', 'scout'].map((handle, index) => {
+    const id = String(index + 1)
+    const s = new Session(null, '', { id, base, model: handle, system: `private-${handle}`, skills: new Map(),
+      peers: [index ? 'atlas' : 'scout'], replyInChannel: true, proactiveChannels: ['7'], proactiveIntervalMinutes: 1 }, runner)
+    s.ready({ id, handle }, '100')
+    s.remember({ id: '7', kind: 'CHANNEL', workspaceId: '3', memberIds: ['1', '2', '8', '9'] })
+    s.fire = () => {}
+    return s
+  })
+}
+
+const post = (seq, senderId, text, extra = {}) => ({ conversationId: '7', senderId, seq: String(seq), createdAt: '120',
+  plain: { message: { content: { text }, ...extra } } })
+
+test('channel context pins a quoted exchange, distinguishes speakers and peers, and excludes other threads and removed text', async () => {
+  const [s, peer] = channelPair()
+  const question = post(30, '8', '@atlas 그럼 이건?', { replyToSeq: '2' })
+  question.plain.message.content.mentions = [{ userId: '1' }]
+  const history = [post(2, '8', 'old'), ...Array.from({ length: 14 }, (_, i) => post(i + 3, '9', `aside ${i}`)),
+    post(17, '1', 'my reply'), post(18, '2', 'another view'), post(19, '8', 'unrelated thread', { threadRootSeq: '3' }),
+    post(20, '9', 'removed'), { conversationId: '7', createdAt: '120', seq: '21', redacted: { targetSeq: '20' } },
+    { conversationId: '7', createdAt: '120', seq: '22', plain: { edit: { targetSeq: '2', content: { text: 'updated' } } } },
+    { ...post(23, '9', 'elsewhere'), conversationId: '10' }, { ...post(24, '8', 'pre-connect'), createdAt: '99' }]
+  s.request = async ({ getHistory }) => ({ events: { events: history.slice(-getHistory.limit) } })
+  let input
+  s.reply = async (_id, _root, _stream, messages) => { input = messages }
+  await s.receive(question)
+  assert.equal(input.length, 13)
+  assert.equal(input[1].content, '[Directly quoted by the current question] [#1 P1]\nupdated')
+  assert.match(input[2].content, /^\[#2 P2\]/)
+  assert.deepEqual(input.slice(-3).map(m => m.role), ['assistant', 'user', 'user'])
+  assert.deepEqual(input.slice(-3).map(m => m.content), ['[#10 @atlas]\nmy reply', '[#11 @scout]\nanother view', '[#12 P1 quotes #1]\n@atlas 그럼 이건?'])
+  assert.match(input[0].content, /Available peers: @scout/)
+  assert.doesNotMatch(JSON.stringify(input), /private-scout|elsewhere|unrelated thread|removed|pre-connect/)
+  peer.agent.peers = []
+  await s.receive({ ...question, seq: '31' })
+  assert.doesNotMatch(JSON.stringify(input), /@scout/)
+})
+
+test('long threads recover the latest eligible replies without mixing in the main timeline or a different root', async () => {
+  const [s] = channelPair()
+  const root = '9007199254740993'
+  const seq = n => String(BigInt(root) + BigInt(n))
+  const reply = (n, text) => post(seq(n), '9', text, { threadRootSeq: root })
+  s.request = async ({ getThread }) => {
+    if (!getThread.afterSeq) return { events: { hasMore: true, events: [post(root, '9', 'old root')] } }
+    assert.equal(getThread.afterSeq, seq(36))
+    return { events: { events: [reply(95, 'last point'), post(seq(96), '8', 'channel'),
+      post(seq(97), '8', 'another thread', { threadRootSeq: '3' }), reply(101, 'later')] } }
+  }
+  let input
+  s.reply = async (_id, _root, _stream, messages) => { input = messages.slice(1).map(m => m.content) }
+  s.trackThread('7', root)
+  await s.receive(reply(100, 'follow up'))
+  assert.deepEqual(input, ['[#1 P1]\nlast point', '[#2 P1]\nfollow up'])
+})
+
+test('a conversational invitation mentions one shared peer at a UTF-8 offset; delegated Responses stay tool-free', async t => {
+  const calls = []
+  const base = await fixture(t, (req, res, body) => {
+    calls.push({ url: req.url, body })
+    const text = body.model === 'atlas' ? '제 의견은 A입니다.\n@scout님, B는 어떤가요?' : '@atlas B도 좋습니다.'
+    responses(res, { type: 'response.completed', response: { output: [{ type: 'message', content: [{ text }] }] } })
+  })
+  const [a, b] = channelPair(base)
+  const history = [post(1, '8', '@atlas 같이 검토해줘')]
+  history[0].plain.message.content.mentions = [{ userId: '1' }]
+  for (const s of [a, b]) {
+    Object.assign(s.agent, { webSearch: true, builtins: builtinNames, rest: [{ name: 'lookup', query: [] }] })
+    s.request = async op => {
+      if (op.getHistory) return { events: { events: history.slice(0, -1) } }
+      if (op.streamStart) return { ok: {} }
+      const { streamId, final } = op.streamEnd
+      const e = post(history.length + 1, s.me, '', { ...final.plain.message, streamId })
+      history.push(e)
+      return { sendResult: e }
+    }
+  }
+  await a.receive(history[0])
+  assert.deepEqual(history[1].plain.message.content.mentions, [{ userId: '2', offset: Buffer.byteLength('제 의견은 A입니다.\n'), length: 6 }])
+  await b.receive(history[1])
+  await a.receive(history[2])
+  assert.equal(history[2].plain.message.content.mentions, undefined)
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].url, '/responses')
+  assert.equal(calls[1].body.tools, undefined)
+  assert.match(calls[1].body.input[0].content, /@atlas/)
+  assert.doesNotMatch(calls[1].body.input[0].content, /Available peers/)
+  assert.equal(calls[1].body.input[1].content, '[#1 P1]\n@atlas 같이 검토해줘')
+  const inline = { text: '저는 A입니다. @scout, B는 어때요?' }
+  a.handoff(inline, '7', '89')
+  assert.deepEqual(inline.mentions, [{ userId: '2', offset: Buffer.byteLength('저는 A입니다. '), length: 6 }])
+  for (const text of ['Thanks to @scout for this.', 'I agree. @scout helped.', '> @scout hello', '```\n@scout hello\n```', '@scouter hello']) {
+    const content = { text }
+    a.handoff(content, '7', '90')
+    assert.equal(content.mentions, undefined)
+  }
+})
+
+test('only an available peer in the same permitted conversation can receive an invitation', () => {
+  const [a, b] = channelPair()
+  const invite = mentions => {
+    const content = { text: 'I would try A.\n@scout what would you try?' }
+    a.handoff(content, '7', '90', mentions)
+    return content.mentions
+  }
+  assert.equal(invite([{ userId: '2' }]), undefined)
+  b.active.set('7', {})
+  assert.equal(invite(), undefined)
+  b.active.clear()
+  b.cooldowns.set('mention:7', Date.now() + 10000)
+  assert.equal(invite(), undefined)
+  b.cooldowns.clear()
+  b.remember({ id: '7', kind: 'CHANNEL', workspaceId: '3', archived: true })
+  assert.equal(invite(), undefined)
+  b.conversations.clear()
+  a.remember({ id: '7', kind: 'CHANNEL', memberIds: ['1', '8'] })
+  assert.equal(invite(), undefined)
+  assert.equal(b.handoffs.size, 0)
+})
+
+function transcript(messages) {
+  assert.equal(messages.length, 2)
+  assert.equal(messages[1].role, 'user')
+  return JSON.parse(messages[1].content.split('\n')[1])
+}
+
+test('mutual volunteers build on the committed reply to the same human, never on bot triggers or in a loop', async t => {
+  const calls = [], claims = []
+  const base = await fixture(t, (_req, res, body) => {
+    calls.push(body)
+    stream(res, { content: `POST: ${body.model} view` })
+  })
+  const [a, b] = channelPair(base)
+  const timeline = [post(1, '8', 'Which option?')]
+  for (const s of [a, b]) s.request = async op => {
+    if (op.getHistory) return { events: { events: timeline.filter(e => !op.getHistory.beforeSeq || +e.seq < +op.getHistory.beforeSeq) } }
+    const { triggerSeq, text } = op.agentAction
+    if (!text) { claims.push([s.me, triggerSeq]); return { ok: {} } }
+    const e = post(timeline.length + 1, s.me, text)
+    timeline.push(e)
+    return { sendResult: { conversationId: '7', seq: e.seq } }
+  }
+  await Promise.all([a.receive(timeline[0]), b.receive(timeline[0])])
+  assert.deepEqual(calls.map(c => transcript(c.messages)),
+    [['[#1 P1]\nWhich option?'], ['[#1 P1]\nWhich option?', '[#2 @atlas]\natlas view']])
+  assert.match(calls[1].messages[0].content, /@atlas/)
+  assert.ok(calls.every(c => !c.tools))
+  assert.equal(timeline.length, 3)
+  a.cooldowns.clear(); b.cooldowns.clear()
+  await b.receive(timeline[1]); await a.receive(timeline[2])
+  assert.deepEqual(claims, [['1', '1'], ['2', '1']])
+  assert.equal(a.runner.running, 0)
+})
+
+test('a silent peer leaves the floor open; missing or oversized contributions are never guessed', async t => {
+  let calls = 0
+  const base = await fixture(t, (_req, res) => stream(res, { content: ++calls === 1 ? 'SKIP' : 'POST: answer' }))
+  for (const scenario of ['silent', 'removed', 'oversized']) {
+    const [a, b] = channelPair(base)
+    const question = post(1, '8', 'question')
+    const timeline = [question]
+    for (const s of [a, b]) s.request = async op => {
+      if (op.getHistory) return { events: { events: timeline } }
+      if (!op.agentAction.text) return { ok: {} }
+      if (scenario === 'oversized') timeline.push(post(2, s.me, '\u0001'.repeat(6000)))
+      return { sendResult: { conversationId: '7', seq: '2' } }
+    }
+    const before = calls
+    await Promise.all([a.receive(question), b.receive(question)])
+    assert.equal(calls - before, scenario === 'silent' ? 2 : 1)
+    assert.equal(a.runner.running, 0)
+  }
+})
+
+test('edits and withdrawals cancel a pending voluntary reply before inference', async () => {
+  for (const change of [{ plain: { edit: { targetSeq: '1' } } }, { plain: { delete: { targetSeq: '1' } } }, { redacted: { targetSeq: '1' } }]) {
+    const [a] = channelPair()
+    a.request = async op => {
+      assert.equal(op.agentAction.triggerSeq, '1')
+      await a.receive({ ...change, conversationId: '7', seq: '2' })
+      return { ok: {} }
+    }
+    await a.receive(post(1, '8', 'outdated'))
+    assert.equal(a.runner.running, 0)
+  }
+})
+
+test('a newer question supersedes in-flight voluntary replies without displacing a direct mention', async t => {
+  const started = Promise.withResolvers()
+  const base = await fixture(t, (_req, res, body) => {
+    if (body.messages[0].content.includes('POST:')) return started.resolve()
+    stream(res, { content: 'direct answer' })
+  })
+  const [a, b] = channelPair(base)
+  const posts = []
+  for (const s of [a, b]) s.request = async op => {
+    if (op.getHistory) return { events: {} }
+    if (op.agentAction?.text) posts.push(op.agentAction.text)
+    if (op.streamEnd) posts.push(op.streamEnd.final.plain.message.content.text)
+    return { ok: {} }
+  }
+  const old = post(1, '8', 'old question')
+  const pending = [a.receive(old), b.receive(old)]
+  await started.promise
+  const fresh = post(2, '8', '@atlas new question')
+  fresh.plain.message.content.mentions = [{ userId: '1' }]
+  await Promise.all([...pending, a.receive(fresh), b.receive(fresh)])
+  assert.deepEqual(posts, ['direct answer'])
+  assert.equal(a.runner.running, 0)
 })
 
 test('one budget covers all sessions; no queue when full', () => {
@@ -342,7 +562,7 @@ test('unmentioned participation requires a reservation, skips silently, respects
   const calls = []
   const base = await fixture(t, (_req, res, body) => {
     assert.equal(body.tools, undefined)
-    calls.push(body.input.map(m => m.content))
+    calls.push(transcript(body.input))
     responses(res, { type: 'response.output_text.delta', delta: calls.length === 1 ? 'SKIP' : 'POST: Useful.' },
       { type: 'response.completed', response: { output: [] } })
   })
@@ -368,7 +588,7 @@ test('unmentioned participation requires a reservation, skips silently, respects
   await s.receive(msg('5', '132', 'bot'))
   await s.receive(msg('6', '133', 'skip'))
   await s.receive(msg('7', '134', 'too soon'))
-  assert.deepEqual(calls.map(m => m.slice(1)), [['context', 'skip']])
+  assert.deepEqual(calls, [['[#1 P1]\ncontext', '[#2 P1]\nskip']])
   assert.deepEqual(actions.map(a => a.triggerSeq), ['5', '6'])
   s.cooldowns.clear()
   await s.receive(msg('8', '135', 'speak'))
@@ -545,7 +765,7 @@ test('empty channel replies never become model history or arm follow-ups; human 
     assert.notEqual(history.at(-1).plain.message.content.text, '(no answer)')
     assert.equal(s.followUps.size, question === '다시' ? 1 : 0)
   }
-  assert.deepEqual(inputs.at(-1), ['', '(no answer)', '첫 질문', '두 번째', '다시'])
+  assert.deepEqual(inputs.at(-1).slice(1), ['[#1 P1]\n(no answer)', '[#2 P1]\n첫 질문', '[#3 P1]\n두 번째', '[#4 P1]\n다시'])
   assert.equal(history.at(-1).plain.message.content.text, '정상 답변')
 })
 

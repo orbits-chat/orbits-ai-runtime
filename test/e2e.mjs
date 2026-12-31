@@ -36,7 +36,7 @@ const scout = !paired && await bot('scout')
 let botId = atlas?.bot?.user.id, scoutId = scout?.bot?.user.id
 const rpc = body => post('/v1/rpc', body, alice.token)
 const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
-const calls = [], automationCalls = []
+const calls = [], automationCalls = [], discussion = []
 let proactiveId, proactiveChannel
 let lookups = 0
 const model = createServer(async (req, res) => {
@@ -56,8 +56,11 @@ const model = createServer(async (req, res) => {
   if (id === 'scout') assert.equal(tools, undefined) // delegated turns have no REST access
   assert.equal(stream, true)
   const automation = id === 'nova'
-  const history = messages.map(m => m.content)
-  if (automation) automationCalls.push(history)
+  const participate = messages[1]?.content?.startsWith('Assess this channel transcript,')
+  const texts = participate ? JSON.parse(messages[1].content.split('\n')[1]) : messages.slice(1).map(m => m.content)
+  const history = [messages[0].content, ...texts.map(text => text?.replace(/^\[#\d+ [^\n]+\]\n/, ''))]
+  if (participate) discussion.push({ id, history })
+  else if (automation) automationCalls.push(history)
   else calls.push(history)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
@@ -68,11 +71,15 @@ const model = createServer(async (req, res) => {
     const fn = { name: 'issue_status', arguments: JSON.stringify({ id: 'A&B' }) }
     const call = { index: 0, id: 'issue', function: fn }
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n\n`)
+  } else if (participate) {
+    assert.equal(tools, undefined)
+    delta(`POST: ${id} ${history.at(-1) === 'continue here' ? 'first' : 'second'}`)
   } else if (automation) {
     const task = history.at(-1)
     delta(history[0].includes('POST:') ? `POST: ${task}` : `answer: ${task}`)
   } else if (messages.at(-1).content.includes('delegate')) {
-    delta(id === 'scout' ? '@atlas delegate done' : '@scout delegate please')
+    if (id === 'scout') delta('@atlas delegate done')
+    else delta(history[0].includes('Available peers: @scout') ? '먼저 제안합니다.\n@scout delegate please' : '@scout delegate please')
   } else {
     delta('안녕')
     await sleep(messages.at(-1).content === 'stop' ? 2000 : 450)
@@ -130,11 +137,12 @@ try {
       return agent.user.id
     }
     botId = await add('atlas', 'scout')
-    scoutId = await add('scout', 'atlas')
     proactiveChannel = (await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'briefings' } })).conversations.conversations[0].id
+    const participation = { replyInChannel: true, proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5 }
+    scoutId = await add('scout', 'atlas', { ...participation, peers: ['atlas', 'nova'] })
     const startAt = String(Date.now() - 1000)
-    proactiveId = await add('nova', null, { allChannels: false, channelIds: [proactiveChannel], replyInChannel: true, replyIntervalSeconds: 60,
-      proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5, schedules: [
+    proactiveId = await add('nova', 'scout', { ...participation, allChannels: false, channelIds: [proactiveChannel], replyIntervalSeconds: 60,
+      schedules: [
         { channelId: proactiveChannel, startAt, prompt: 'daily', repeatMinutes: 1440 },
         { dmHandle: 'alice', startAt, prompt: 'greeting' },
         { dmHandle: 'alice', afterSilenceMinutes: 1, prompt: 'follow up' }
@@ -158,17 +166,27 @@ try {
     await sleep(100)
     await send(proactiveChannel, '@nova too soon')
     await send(proactiveChannel, 'continue here')
-    const contribution = await until(() => automatic('continue here'), 'unmentioned continuation')
-    assert.equal(contribution.plain.message.threadRootSeq, undefined)
-    assert.equal(contribution.plain.message.streamId, undefined)
-    assert.ok(automationCalls.at(-1).includes('answer: @nova hello'))
+    const contributions = await until(() => {
+      const rows = frames.flatMap(f => f.events?.events ?? []).filter(e => e.conversationId === proactiveChannel &&
+        /^(nova|scout) (first|second)$/.test(e.plain?.message?.content?.text))
+      return rows.length >= 2 && rows
+    }, 'complementary contributions')
+    assert.equal(discussion.length, 2)
+    const [first, second] = discussion
+    assert.notEqual(first.id, second.id)
+    assert.ok(first.history.includes('answer: @nova hello'))
+    assert.deepEqual(second.history.slice(-2), ['continue here', `${first.id} first`])
+    assert.ok(second.history[0].includes(`@${first.id}`))
+    assert.deepEqual(contributions.map(e => e.plain.message.content.text), [`${first.id} first`, `${second.id} second`])
+    assert.ok(contributions.every(e => !e.plain.message.threadRootSeq && !e.plain.message.streamId && !e.plain.message.content.mentions))
     await send(proactiveChannel, 'cooldown')
     await send(greeting.conversationId, 'question')
     await until(() => automatic('answer: question'), 'DM answer')
     await until(() => automatic('follow up'), 'one quiet follow-up', 85_000)
     assert.deepEqual(automationCalls.at(-1).slice(1), ['answer: question', 'follow up'])
-    assert.equal(automationCalls.length, 6)
-    console.log('PASS: automatic enrollment, first DM, scheduled post, main timeline context, participation, cooldowns and quiet follow-up')
+    assert.equal(automationCalls.length, 5)
+    assert.equal(discussion.length, 2)
+    console.log('PASS: automatic enrollment, first DM, scheduled post, main timeline context, coordinated volunteers, cooldowns and quiet follow-up')
     frames.length = 0
   }
   const dm = await create('DM')
@@ -196,6 +214,8 @@ try {
   assert.equal(replies()[1].plain.message.content.mentions, undefined)
   assert.equal(calls.length, 6)
   if (paired) {
+    assert.equal(replies()[0].plain.message.content.mentions[0].offset, Buffer.byteLength('먼저 제안합니다.\n'))
+    assert.deepEqual(calls[5].slice(1), ['@atlas delegate', '먼저 제안합니다.\n@scout delegate please'])
     frames.length = 0
     const solo = await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'solo' } })
     const id = solo.conversations.conversations[0].id
