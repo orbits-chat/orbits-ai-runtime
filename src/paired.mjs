@@ -39,7 +39,7 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
       Buffer.from(sealed, 'base64')).toString('utf8')
   }
   if (!user.isAgent || !user.id || !revision || !spec.model || spec.handle !== user.handle || spec.paused) throw new Error('Invalid assignment')
-  if (spec.modelUrl && new URL(spec.modelUrl).href.replace(/\/$/, '') !== local.base) throw new Error('Model endpoint not approved')
+  const provider = local.modelFor(spec.modelUrl)
   let mcp
   if (spec.mcpUrl) {
     if (!local.mcp || new URL(spec.mcpUrl).href !== local.mcp.url.href || !spec.tools?.length ||
@@ -71,7 +71,7 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
     return { name, description, url: endpoint, query, apiKeyHeader, token: credential }
   })
   return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest, builtins,
-    base: local.base, key: open('model', spec.modelUrl, spec.modelKey, local.key), webSearch: local.webSearch, historySince: local.historySince, mcp,
+    ...provider, key: open('model', spec.modelUrl, spec.modelKey, provider.key), historySince: local.historySince, mcp,
     skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
     replyInChannel: Boolean(spec.replyInChannel), replyIntervalSeconds: spec.replyIntervalSeconds ?? 0,
     proactiveChannels: spec.proactiveChannelIds ?? [], proactiveIntervalMinutes: spec.proactiveIntervalMinutes ?? 0,

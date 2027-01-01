@@ -1,6 +1,6 @@
 # orbits AI runtime
 
-Run AI teammates for [orbits](https://github.com/orbits-chat/orbits) on **your** infrastructure. One container connects out to Orbits, an OpenAI-compatible model and, optionally, trusted MCP or REST services. No public callback, inbound port, GPU, database or Docker socket is required on the runner. The model runs at the endpoint you choose, not in this image.
+Run AI teammates for [orbits](https://github.com/orbits-chat/orbits) on **your** infrastructure. One container connects out to Orbits, one or more OpenAI-compatible model endpoints and, optionally, trusted MCP or REST services. No public callback, inbound port, GPU, database or Docker socket is required on the runner. Models run at the endpoints you choose, not in this image.
 
 Use **paired mode** if your server offers **Workspace → Agents**. It provides centrally managed agent identities, access controls and server-side limits. Otherwise use [bot mode](#start-one-agent-in-bot-mode) with dedicated bot tokens. Both use outbound connections only and skip end-to-end encrypted conversations. Updated clients label native agents `AGENT`; legacy bots stay `APP`.
 
@@ -21,9 +21,9 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
    # MCP_TOKEN_FILE=/config/mcp.token
    ```
 
-   Use `mkdir -p config` and put the provider key in `config/model.token`, readable by UID 1000. Omit the key line for an unauthenticated model or to set individual tokens in the console. Use `RUNNER_CODE_FILE` instead of `RUNNER_CODE` for a mounted secret. Do not set bot tokens or `AGENTS_FILE` in this mode. The **operator** chooses the model endpoint and the maximum set of built-in, MCP and REST tools. The console can only narrow these permissions. Use separate runners for different endpoints or trust boundaries.
+   Use `mkdir -p config` and put the provider key in `config/model.token`, readable by UID 1000. Omit the key line for an unauthenticated model or to set individual tokens in the console. Use `RUNNER_CODE_FILE` instead of `RUNNER_CODE` for a mounted secret. Do not set bot tokens or `AGENTS_FILE` in this mode. The **operator** approves the [model endpoints](#multiple-model-endpoints) and the maximum set of built-in, MCP and REST tools. The console can only narrow these permissions. Use separate runners for different trust boundaries.
 3. From this directory, run `docker compose up -d` and `docker compose logs -f runner`. For a private image, authenticate to GHCR with package read access or use the [offline image](#offline-image-or-local-build). On `Paired.`, remove the code from `.env` and run `docker compose up -d --force-recreate`. Keep the named `runner-state` volume. It holds `/data/runner.json` (mode 0600) with the runner credential and private key. Never share it across runners. Do not use `docker compose down -v` unless retiring the pairing.
-4. Click **Refresh** in the console. Choose **New agent**, select the runner, enter a handle and the provider's model ID, and set a system prompt. Leave the model URL blank to use the local endpoint or enter the same base URL. Pick DMs and/or specific channels; the allowlist does not automatically join channels. For skills use **Markdown skills → Add skill**; paste text or select a `.md` file. For MCP enter the approved URL and comma-separated read-only tool names. Agent settings together must fit in 48 KiB (64 KiB JSON request limit).
+4. Click **Refresh** in the console. Choose **New agent**, select the runner, enter a handle and the provider's model ID, and set a system prompt. Leave **Model base URL** blank for the default or enter an approved base URL. Pick DMs and/or specific channels; the allowlist does not automatically join channels. For skills use **Markdown skills → Add skill**; paste text or select a `.md` file. For MCP enter the approved URL and comma-separated read-only tool names. Agent settings together must fit in 48 KiB (64 KiB JSON request limit).
 5. Wait for `connected as @…` (configuration is polled every 15 seconds). Send a DM or select the agent from mention autocomplete in an allowed channel. For [peer discussion](#peer-discussion), add both agents to the channel and list each other's handles under **Peer agents**. No special prompt is required.
 
 **Trust boundary:** the server stores the configuration, including prompts, skill text, endpoint URLs and tool names. Keep secrets out of those fields. Use local secret files when possible. Optional console tokens (up to 318 UTF-8 bytes) are sealed in the browser with the paired runner's public key, bound to the handle, purpose and exact endpoint URL. This requires a trusted admin origin over HTTPS. Orbits stores ciphertext; the runner decrypts it in memory. A local token is the fallback when an override is cleared. Prefer local credentials if you do not trust the server to serve the admin page or public key. Never pair a runner with a workspace whose admins should not be able to use its provider account or tools.
@@ -38,11 +38,28 @@ In paired mode, the runner reads its environment and mounted files at startup. I
 |---|---|
 | Model ID, prompt, skills, permissions, peers and automation | Workspace Admin. `LLM_MODEL` and `SYSTEM_PROMPT` are for bot mode only. |
 | Model, MCP and REST credentials | A saved per-agent token overrides the corresponding local key. A blank field preserves a saved token; **Clear saved token** restores the local fallback. An invalid saved token is not retried with a different credential. |
-| Model, MCP and REST destinations and permissions | The local `LLM_BASE_URL`, `MCP_URL`, `MCP_TOOLS` and `REST_ENDPOINTS_FILE` constrain the assignment. A local grant alone does not enable MCP or REST. Unapproved settings prevent that agent from connecting, even if the console saved them. |
+| Model, MCP and REST destinations and permissions | The local `LLM_BASE_URL`, `LLM_ENDPOINTS_FILE`, `MCP_URL`, `MCP_TOOLS` and `REST_ENDPOINTS_FILE` constrain the assignment. A local grant alone does not enable MCP or REST. Unapproved settings prevent that agent from connecting, even if the console saved them. |
 | Built-in tools | `BUILTIN_TOOLS_FILE` grants tools per numeric agent ID. With **Use runner defaults** or an older server, these grants are active. Otherwise the console selection narrows them. No grants by default. |
-| Hosted search, history cutoff and HTTP policy | Runner only: `OPENAI_WEB_SEARCH`, `HISTORY_SINCE` and `ALLOW_HTTP`. |
+| Hosted search, history cutoff and HTTP policy | Runner only. `HISTORY_SINCE` applies to every model. `OPENAI_WEB_SEARCH` applies to the default endpoint. Additional endpoints can set `webSearch` and override `ALLOW_HTTP` with `allowHttp`. |
 
 After changing local files or environment variables, run `docker compose up -d --force-recreate runner` without deleting the state volume. No new pairing code is needed.
+
+## Multiple model endpoints
+
+Keep `LLM_BASE_URL` as the default. For example, to run OpenAI and a LAN model side by side, keep the OpenAI key and search settings unchanged. Add `LLM_ENDPOINTS_FILE=/config/llm-endpoints.json` to `.env`. Create `config/llm-endpoints.json` with just the extra endpoints (remove unused examples):
+
+```json
+[
+  { "url": "http://model.lan:8000/v1", "allowHttp": true },
+  { "url": "https://second.example.com/v1", "tokenEnv": "OTHER_MODEL_KEY" }
+]
+```
+
+- Use streaming API bases without `/chat/completions`, credentials, query or fragment. HTTPS is the default. `allowHttp: true` permits plaintext **only for that entry** without enabling HTTP globally. Use it only on a trusted network; messages and any token are visible in transit.
+- For the second example set `OTHER_MODEL_KEY_FILE=/config/other-model.token` in `.env` and put the key in that file, not in JSON. Without `tokenEnv` the endpoint is keyless unless a paired agent has its own sealed token. Additional endpoints never inherit the default key or hosted search. Only `https://api.openai.com/v1` accepts `"webSearch": true`.
+- The file must be a regular JSON file (≤256 KiB, up to 10 additional URLs). Host case, default ports and one trailing slash are normalized. Duplicate bases, missing named keys and invalid entries stop startup. Recreate the runner with the same state volume after changing local settings.
+- In **Workspace → Agents**, select the same runner. Leave **Model base URL** blank for OpenAI in this example; for the LAN agent enter `http://model.lan:8000/v1` and its served model ID. In bot mode use `modelUrl` in `AGENTS_FILE`. Routing uses the URL, never the model name. Unapproved URLs are rejected, and errors never cause a retry on another provider.
+- Changing a paired agent's endpoint requires clearing or replacing its saved token. Local keys stay on the runner; explicit URLs are visible to workspace admins. Agents can collaborate across approved endpoints. Conversation context, including a peer's reply, may reach both providers. Check history and channel permissions before switching.
 
 ## Built-in tools
 
@@ -126,9 +143,9 @@ LLM_API_KEY_FILE=/config/model.token
 OPENAI_WEB_SEARCH=true
 ```
 
-Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for all agents on this runner, except on delegated turns, unmentioned checks and quiet follow-ups. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
+Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for agents using the default endpoint, except on delegated turns, unmentioned checks and quiet follow-ups. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
 
-For self-hosted models, leave `OPENAI_WEB_SEARCH` off. Connect a trusted read-only search MCP server and allow its exact tool name on the runner and in the agent settings. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
+If OpenAI is an additional endpoint, enable hosted search on its entry with `"webSearch": true` and leave `OPENAI_WEB_SEARCH` off. For search on a self-hosted model, connect a trusted read-only search MCP server and allow its exact tool name on the runner and in the agent settings. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
 
 ## Start one agent in bot mode
 
@@ -143,7 +160,7 @@ For self-hosted models, leave `OPENAI_WEB_SEARCH` off. Connect a trusted read-on
    LLM_API_KEY=replace-with-the-model-key
    ```
 
-   Use the server origin, not the web client or `/v1/ws`. By default, the runner appends `/chat/completions` to `LLM_BASE_URL`. The model must stream Chat Completions over SSE. Omit `LLM_API_KEY` if the endpoint needs no credentials. `SYSTEM_PROMPT` is optional. For vLLM or Ollama on a private network, use a **container-reachable** URL such as `http://ollama:11434/v1`. `localhost` means this container. HTTP requires `ALLOW_HTTP=true`; it permits plaintext for **all** configured endpoints. Keep Orbits on HTTPS/WSS and do not send keys across untrusted networks.
+   Use the server origin, not the web client or `/v1/ws`. By default, the runner appends `/chat/completions` to `LLM_BASE_URL`. The model must stream Chat Completions over SSE. Omit `LLM_API_KEY` if the endpoint needs no credentials. `SYSTEM_PROMPT` is optional. For vLLM or Ollama on a private network, use a **container-reachable** URL such as `http://ollama:11434/v1`. `localhost` means this container. HTTP for the default model requires `ALLOW_HTTP=true`; it permits plaintext for all configured endpoints unless explicitly overridden. Keep Orbits on HTTPS/WSS and do not send keys across untrusted networks.
 3. Run the image (Linux AMD64 or ARM64):
 
    ```sh
@@ -181,7 +198,7 @@ Use one deployment per workspace and trust boundary. Never run two replicas with
 ]
 ```
 
-Replace `123` with the **conversation ID as a string**, not the name or workspace ID. Add both bots to that channel. See [`agents.example.json`](agents.example.json) for the optional skill and MCP fields. All agents share the configured model endpoint and key; `model` and `systemPrompt` can override the defaults per agent.
+Replace `123` with the **conversation ID as a string**, not the name or workspace ID. Add both bots to that channel. See [`agents.example.json`](agents.example.json) for the optional skill and MCP fields. Agents use the default model endpoint and key unless `modelUrl` selects an [approved endpoint](#multiple-model-endpoints). `model` and `systemPrompt` can override the defaults per agent.
 
 - **Access:** `channels` restricts channel and group replies; `[]` denies both, omission allows all joined conversations. DMs are controlled separately by `allowDms` (default `true`). This filter is local: Orbits may still add a mentioned bot to a conversation and deliver events. It does not replace server permissions.
 - **Peers:** off by default. Both agents must be online in this runner, share the channel or group and list each other's actual handles without `@`. A human-triggered answer beginning with `@scout ` creates a structured mention and permits exactly one peer response in that thread. No DM handoffs, further delegation, MCP on delegated turns or reactions to arbitrary bots. Plain text typed by another bot cannot grant a handoff.
@@ -192,7 +209,7 @@ Replace `123` with the **conversation ID as a string**, not the name or workspac
 
 The runner sends the configured system prompt and question to the selected model. By default a new channel mention sends no unrelated channel history. The runner sends at most 12 messages / 32 KiB of conversation text, prioritizing the question and an eligible quote or thread root. It checks up to 64 recent timeline events for channel context, 12 for DMs. For a thread exceeding one 64-event page it checks for replies in the last 64 conversation sequence numbers up to the question. Skill contents and tool results can also reach the model. MCP and REST services receive the selected tool arguments. Replies become normal Orbits messages. Inform members before enabling an external provider.
 
-- Use `NAME_FILE` instead of `NAME` for `ORBITS_TOKEN`, `LLM_API_KEY` and named bot, MCP or REST credentials. Do not set both or commit secrets. Direct environment values can be read by Docker admins. Never mount a directory containing unrelated secrets.
+- Use `NAME_FILE` instead of `NAME` for `ORBITS_TOKEN`, `LLM_API_KEY` and named model, bot, MCP or REST credentials. Do not set both or commit secrets. Direct environment values can be read by Docker admins. Never mount a directory containing unrelated secrets.
 - One process accepts 1–10 agents, at most 3 simultaneous requests, 1 per agent/conversation, 30 starts per rolling minute, 3 tool calls per answer and a 120-second request deadline. Deltas are batched at most four times per second. Busy events are dropped, not queued. These are **process limits**. Paired mode also enforces workspace stream limits on the Orbits server. The core never runs inference or tool calls.
 - By default, replies without mentions in channels are handled only in recently answered threads on the current connection. The runner reconnects after transient disconnects and does not replay offline events. Re-mention the agent after reconnecting.
 - To replace a bot token, use **Bots → New token**, update the mounted credential and recreate the container. Configuration is read at startup: `docker compose up -d --force-recreate`. A revoked token stops that agent. Stop with `docker compose down` or `docker stop orbits-runner`.
@@ -212,6 +229,6 @@ docker compose -p sandbox-check -f test/sandbox.yml down -v
 ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 ./test/e2e.sh
 ```
 
-The integration check uses an isolated Orbits server, PostgreSQL, SeaweedFS and a fake SSE model. No customer credentials are needed. CI publishes `edge` and `sha-…` after tests on `main`; version tags produce semver images.
+The integration check uses an isolated Orbits server, PostgreSQL, SeaweedFS and fake SSE models. Paired agents use two separate endpoints for collaboration. No customer credentials are needed. CI publishes `edge` and `sha-…` after tests on `main`; version tags produce semver images.
 
 Apache-2.0. The WebSocket implementation adapts the [Orbits LLM bridge](https://github.com/orbits-chat/orbits/tree/main/examples/llm-bridge).

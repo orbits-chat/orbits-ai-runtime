@@ -39,7 +39,7 @@ const create = async kind => (await rpc({ createConversation: { workspaceId: wor
 const calls = [], automationCalls = [], discussion = []
 let proactiveId, proactiveChannel
 let lookups = 0
-const model = createServer(async (req, res) => {
+async function serveModel(req, res) {
   if (req.method === 'GET') {
     assert.equal(req.url, '/v1/issue?id=A%26B')
     assert.equal(req.headers['x-api-key'], 'console-test')
@@ -48,10 +48,12 @@ const model = createServer(async (req, res) => {
     return res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ready"}')
   }
   assert.equal(req.url, '/v1/chat/completions')
-  assert.equal(req.headers.authorization, 'Bearer test-model')
   let body = ''
   for await (const chunk of req) body += chunk
   const { messages, stream, model: id, tools } = JSON.parse(body)
+  const second = paired && id === 'scout'
+  assert.equal(req.socket.localPort, (second ? peerModel : model).address().port)
+  assert.equal(req.headers.authorization, second ? undefined : 'Bearer test-model')
   assert.ok(!body.includes('console-test') && !body.includes('local-test'))
   if (id === 'scout') assert.equal(tools, undefined) // delegated turns have no REST access
   assert.equal(stream, true)
@@ -86,13 +88,21 @@ const model = createServer(async (req, res) => {
     delta('하세요')
   }
   res.end('data: [DONE]\n\n')
-})
-model.listen(0, '127.0.0.1')
-await once(model, 'listening')
-const modelUrl = `http://127.0.0.1:${model.address().port}/v1`
+}
+async function listen(server) {
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  return `http://127.0.0.1:${server.address().port}/v1`
+}
+const model = createServer(serveModel), peerModel = paired && createServer(serveModel)
+const modelUrl = await listen(model), peerUrl = paired && await listen(peerModel)
 const restUrl = `${modelUrl}/issue`
-if (paired) writeFileSync('/tmp/endpoints.json', JSON.stringify([{ url: restUrl, query: ['id'], tokenEnv: 'ISSUE_KEY', apiKeyHeader: true }]))
+if (paired) {
+  writeFileSync('/tmp/models.json', JSON.stringify([{ url: peerUrl, allowHttp: true }]))
+  writeFileSync('/tmp/endpoints.json', JSON.stringify([{ url: restUrl, query: ['id'], tokenEnv: 'ISSUE_KEY', apiKeyHeader: true }]))
+}
 const mode = paired ? {
+  LLM_ENDPOINTS_FILE: '/tmp/models.json', LLM_API_KEY: 'default-only',
   REST_ENDPOINTS_FILE: '/tmp/endpoints.json', ISSUE_KEY: 'local-test',
   RUNNER_MODE: 'paired', RUNNER_STATE_FILE: '/tmp/runner.json',
   RUNNER_CODE: (await post(`${base}/agent-runners`, { name: 'e2e' }, alice.token)).code
@@ -139,7 +149,7 @@ try {
     botId = await add('atlas', 'scout')
     proactiveChannel = (await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'briefings' } })).conversations.conversations[0].id
     const participation = { replyInChannel: true, proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5 }
-    scoutId = await add('scout', 'atlas', { ...participation, peers: ['atlas', 'nova'] })
+    scoutId = await add('scout', 'atlas', { ...participation, peers: ['atlas', 'nova'], modelUrl: peerUrl, modelKey: undefined })
     const startAt = String(Date.now() - 1000)
     proactiveId = await add('nova', 'scout', { ...participation, allChannels: false, channelIds: [proactiveChannel], replyIntervalSeconds: 60,
       schedules: [
@@ -225,12 +235,14 @@ try {
     await send(dm, 'lookup')
     await reply(dm, '0', 'ready')
     assert.equal(lookups, 1)
-    console.log('PASS: REST lookup with console key overriding the local fallback, encoded query and no handoff tool access')
+    console.log('PASS: cross-endpoint handoff, no shared model key, REST lookup with sealed key and no handoff tool access')
   }
   console.log(`PASS: ${paired ? 'paired agents with sealed keys' : 'legacy bots'}, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff`)
 } finally {
   runner.kill()
   client.close()
-  model.close()
-  model.closeAllConnections()
+  for (const server of paired ? [model, peerModel] : [model]) {
+    server.close()
+    server.closeAllConnections()
+  }
 }

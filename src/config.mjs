@@ -27,19 +27,43 @@ export function config(env) {
     check((value || (!required && !file)) && !/[\r\n]/.test(value ?? ''), name)
     return value
   }
-  function endpoint(value, field) {
+  function endpoint(value, field, allowHttp = env.ALLOW_HTTP === 'true') {
     check(URL.canParse(value), field)
     const url = new URL(value)
     check(!url.username && !url.password && !url.search && !url.hash &&
-      (url.protocol === 'https:' || (url.protocol === 'http:' && env.ALLOW_HTTP === 'true')), `${field} (HTTPS required unless ALLOW_HTTP=true)`)
+      (url.protocol === 'https:' || (url.protocol === 'http:' && allowHttp === true)), `${field} (HTTPS required unless HTTP is explicitly allowed)`)
     return url
   }
   const orbits = endpoint(env.ORBITS_URL, 'ORBITS_URL')
   check(orbits.pathname === '/', 'ORBITS_URL: use the server origin')
-  const base = endpoint(env.LLM_BASE_URL, 'LLM_BASE_URL').href.replace(/\/$/, '')
-  const key = secret('LLM_API_KEY', false)
-  const webSearch = env.OPENAI_WEB_SEARCH === 'true'
-  check(!webSearch || base === 'https://api.openai.com/v1', 'OPENAI_WEB_SEARCH requires the official OpenAI endpoint')
+  const models = new Map()
+  function addModel(url, key, webSearch = false, allowHttp) {
+    const field = models.size ? 'LLM_ENDPOINTS_FILE URL' : 'LLM_BASE_URL'
+    check(typeof url === 'string' && url.length <= 2048 && !/[?#]/.test(url), field)
+    const base = endpoint(url, field, allowHttp).href.replace(/\/$/, '')
+    check(!models.has(base), 'duplicate model endpoint')
+    check(typeof webSearch === 'boolean' && (!webSearch || base === 'https://api.openai.com/v1'), 'webSearch requires the official OpenAI endpoint')
+    models.set(base, { base, key, webSearch })
+    return base
+  }
+  const base = addModel(env.LLM_BASE_URL, secret('LLM_API_KEY', false), env.OPENAI_WEB_SEARCH === 'true')
+  if (env.LLM_ENDPOINTS_FILE) {
+    let grants
+    try { grants = JSON.parse(read(env.LLM_ENDPOINTS_FILE, 'LLM_ENDPOINTS_FILE')) }
+    catch { throw new Error('Cannot read LLM_ENDPOINTS_FILE (regular JSON file, max 256 KiB)') }
+    check(Array.isArray(grants) && grants.length <= 10, 'LLM_ENDPOINTS_FILE')
+    for (const grant of grants) {
+      keys(grant, ['url', 'tokenEnv', 'webSearch', 'allowHttp'], 'model endpoint fields')
+      check(grant.allowHttp === undefined || typeof grant.allowHttp === 'boolean', 'allowHttp')
+      addModel(grant.url, grant.tokenEnv === undefined ? undefined : secret(grant.tokenEnv), grant.webSearch, grant.allowHttp)
+    }
+  }
+  function modelFor(url = '') {
+    check(typeof url === 'string' && (!url || URL.canParse(url)), 'model URL')
+    const model = models.get(url ? new URL(url).href.replace(/\/$/, '') : base)
+    if (!model) throw new Error('Model endpoint not approved')
+    return model
+  }
   const historySince = env.HISTORY_SINCE ? Date.parse(env.HISTORY_SINCE) : undefined
   check(historySince === undefined || (historySince > 0 && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(env.HISTORY_SINCE)), 'HISTORY_SINCE (UTC timestamp)')
   if (env.RUNNER_MODE === 'paired') {
@@ -77,7 +101,7 @@ export function config(env) {
         rest.set(url, { query: new Set(query), apiKeyHeader: !!grant.apiKeyHeader, token: grant.tokenEnv === undefined ? undefined : secret(grant.tokenEnv) })
       }
     }
-    return { origin: orbits.origin, paired: { base, key, webSearch, historySince, mcp, rest, builtins, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+    return { origin: orbits.origin, paired: { base, modelFor, historySince, mcp, rest, builtins, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
   }
   check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]
@@ -87,7 +111,7 @@ export function config(env) {
   }
   check(Array.isArray(entries) && entries.length >= 1 && entries.length <= 10, 'agents (1–10)')
   const agents = entries.map(a => {
-    keys(a, ['tokenEnv', 'model', 'systemPrompt', 'channels', 'allowDms', 'peers', 'skills', 'mcp'], 'agent fields')
+    keys(a, ['tokenEnv', 'model', 'modelUrl', 'systemPrompt', 'channels', 'allowDms', 'peers', 'skills', 'mcp'], 'agent fields')
     const model = a.model ?? env.LLM_MODEL
     check(typeof model === 'string' && model.trim(), 'LLM_MODEL or model')
     const system = a.systemPrompt ?? env.SYSTEM_PROMPT ?? 'Answer concisely in the language of the question.'
@@ -112,7 +136,7 @@ export function config(env) {
         typeof t === 'string' && /^[\w-]{1,64}$/.test(t) && t !== 'load_skill'), 'mcp.tools')
       mcp = { url: endpoint(url, 'mcp.url'), token: tokenEnv === undefined ? undefined : secret(tokenEnv), tools: new Set(tools) }
     }
-    return { token: secret(a.tokenEnv), base, key, webSearch, historySince, model, system, channels: a.channels, allowDms: a.allowDms ?? true, peers, skills, mcp }
+    return { token: secret(a.tokenEnv), ...modelFor(a.modelUrl), historySince, model, system, channels: a.channels, allowDms: a.allowDms ?? true, peers, skills, mcp }
   })
   check(new Set(agents.map(a => a.token)).size === agents.length, 'duplicate bot token')
   return { origin: orbits.origin, agents }

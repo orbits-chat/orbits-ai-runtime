@@ -54,8 +54,79 @@ test('paired settings cannot redirect local credentials, enable new MCP tools or
   }
 })
 
-test('paired console overrides apply per agent; clearing them restores local model and MCP credentials', () => {
+test('one paired runner isolates the default OpenAI account, a keyless LAN model and a second account', async t => {
+  const dir = mkdtempSync(`${tmpdir()}/models-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const lan = await fixture(t, (req, res, body) => {
+    assert.equal(req.url, '/v1/chat/completions')
+    assert.equal(req.headers.authorization, undefined)
+    assert.equal(body.model, 'test')
+    stream(res, { content: 'local' })
+  }) + '/v1'
+  const extra = 'https://other.example/v1'
+  const file = `${dir}/models.json`
+  writeFileSync(file, JSON.stringify([{ url: lan + '/', allowHttp: true }, { url: extra, tokenEnv: 'OTHER' }]))
+  writeFileSync(`${dir}/other`, 'other-key\n')
+  const settings = { RUNNER_MODE: 'paired', ORBITS_URL: env.ORBITS_URL, LLM_BASE_URL: 'https://api.openai.com/v1/',
+    LLM_API_KEY: 'default-key', OPENAI_WEB_SEARCH: 'true', HISTORY_SINCE: '2026-01-01T00:00:00Z',
+    LLM_ENDPOINTS_FILE: file, OTHER_FILE: `${dir}/other` }
+  const { paired } = config(settings)
+  const load = modelUrl => assigned(paired, { token: 'runner' }, { user: { id: '1', handle: 'atlas', isAgent: true },
+    revision: '1', spec: { model: 'test', handle: 'atlas', modelUrl } })
+  for (const url of [undefined, '', 'https://API.OPENAI.COM:443/v1/']) {
+    const agent = load(url)
+    assert.deepEqual([agent.base, agent.key, agent.webSearch], ['https://api.openai.com/v1', 'default-key', true])
+  }
+  const local = load(lan)
+  assert.deepEqual([local.key, local.webSearch, local.historySince], [undefined, false, Date.parse(settings.HISTORY_SINCE)])
+  assert.equal(await complete(local), 'local')
+  assert.deepEqual([load(extra).key, load(extra).webSearch, load().key], ['other-key', false, 'default-key'])
+  for (const url of [null, false, [lan], lan + '/other', lan + '?x', lan + '#', extra.replace('https:', 'http:'), 'https://other.example:444/v1'])
+    assert.throws(() => load(url))
+  assert.throws(() => config({ ...settings, ORBITS_URL: 'http://orbits.example' }), /HTTPS/)
+  assert.throws(() => config({ ...settings, MCP_URL: 'http://tools.example' }), /HTTPS/)
+  writeFileSync(file, JSON.stringify([{ url: lan, allowHttp: false }]))
+  assert.throws(() => config({ ...settings, ALLOW_HTTP: 'true' }), /HTTPS/)
+})
+
+test('model grants reject ambiguous destinations, insecure defaults, missing credentials and invalid search settings', t => {
+  const dir = mkdtempSync(`${tmpdir()}/models-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const file = `${dir}/models.json`, url = 'https://other.example/v1'
+  const settings = { ...env, RUNNER_MODE: 'paired', ORBITS_TOKEN: '', LLM_ENDPOINTS_FILE: file }
+  assert.throws(() => config(settings), /LLM_ENDPOINTS_FILE/)
+  writeFileSync(file, '{invalid')
+  assert.throws(() => config(settings), /LLM_ENDPOINTS_FILE/)
+  for (const bad of [{}, [null], [{}], [{ url: [url] }], [{ url: 'https://MODEL.example:443/v1' }], [{ url }, { url: url + '/' }],
+    [{ url: 'http://lan/v1' }], [{ url: 'https://key@host/' }], [{ url: url + '?' }], [{ url: url + '#frag' }],
+    [{ url, token: 'literal' }], [{ url, tokenEnv: 'MISSING' }], [{ url, allowHttp: 'true' }], [{ url, webSearch: true }],
+    [{ url, webSearch: 'false' }], Array.from({ length: 11 }, (_, i) => ({ url: url + i }))]) {
+    writeFileSync(file, JSON.stringify(bad))
+    assert.throws(() => config(settings))
+  }
+})
+
+test('legacy multi-bot mode can select approved models without changing the default', t => {
+  const dir = mkdtempSync(`${tmpdir()}/bots-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const settings = { ...env, AGENTS_FILE: `${dir}/bots.json`, LLM_ENDPOINTS_FILE: `${dir}/models.json`,
+    OTHER_BOT: 'other-bot', LLM_API_KEY: 'primary', SEARCH_KEY: 'secondary' }
+  const url = 'https://api.openai.com/v1'
+  writeFileSync(settings.LLM_ENDPOINTS_FILE, JSON.stringify([{ url, tokenEnv: 'SEARCH_KEY', webSearch: true }]))
+  writeFileSync(settings.AGENTS_FILE, JSON.stringify([{ tokenEnv: 'ORBITS_TOKEN' }, { tokenEnv: 'OTHER_BOT', modelUrl: url }]))
+  assert.deepEqual(config(settings).agents.map(a => [a.base, a.key, a.webSearch]),
+    [['https://model.example/v1', 'primary', false], [url, 'secondary', true]])
+  writeFileSync(settings.LLM_ENDPOINTS_FILE, '[]')
+  assert.throws(() => config(settings), /not approved/)
+})
+
+test('paired console overrides apply per agent; clearing them restores local model and MCP credentials', t => {
+  const dir = mkdtempSync(`${tmpdir()}/override-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  const other = 'https://other.example/v1/'
+  writeFileSync(`${dir}/models.json`, JSON.stringify([{ url: other, tokenEnv: 'OTHER_KEY' }]))
   const { paired } = config({ ...env, RUNNER_MODE: 'paired', ORBITS_TOKEN: '', LLM_API_KEY: 'local-model',
+    LLM_ENDPOINTS_FILE: `${dir}/models.json`, OTHER_KEY: 'other-key',
     MCP_URL: 'https://tools.example/mcp', MCP_TOOLS: 'read,other', MCP_TOKEN: 'local-mcp' })
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 3072 })
   const seal = (kind, url) => publicEncrypt({ key: publicKey, oaepHash: 'sha256',
@@ -70,6 +141,9 @@ test('paired console overrides apply per agent; clearing them restores local mod
   const cleared = load({})
   assert.deepEqual([cleared.key, cleared.mcp.token], ['local-model', 'local-mcp'])
   assert.throws(() => load({ mcpKey: seal('model', spec.modelUrl) }))
+  assert.throws(() => load({ modelUrl: other, modelKey: seal('model', spec.modelUrl) }))
+  assert.equal(load({ modelUrl: other, modelKey: seal('model', other) }).key, 'console-model')
+  assert.equal(load({ modelUrl: other }).key, 'other-key')
 })
 
 test('paired built-ins require a grant for the exact agent; an explicit empty console selection denies all', t => {
