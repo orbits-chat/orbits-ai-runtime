@@ -34,6 +34,8 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
 
 With server V47 or newer, the runner advertises `personalAgents` in its inventory. A workspace administrator can approve a specific member, runner, model and optionally an approved base URL in **Workspace → Agents → Personal agents**. This reserves one of ten workspace slots. The owner can create one agent under **Agent chats → My agent**. Only its owner's plaintext DM is eligible. Personal agents use local model credentials, never tools, hosted search, delegation, channels or group chats. Revoking the approval removes both the agent and its tasks.
 
+With a server that supports opening DMs, the first connection within 30 seconds of creation can receive the owner's latest message from before the runner connected. The runner treats this as one ordinary DM turn, with the same history cutoff and no tools. It does not initiate a greeting or replay a backlog on reconnect. Update both server and runner for this behavior.
+
 A timed task (once or every 15–10080 minutes) and an immediate background task on save are independent. Each runs with the personal instructions and its own task text only. Results go to the owner's DM. Personal jobs wait for spare capacity, leaving one of three runner slots for interactive work. A busy runner may try within the two-minute scheduling window; missed slots and failed generations are not retried. Editing or pausing interrupts work. Model charges may apply. The separate **Workspace agent** briefing runs on the Orbits server, not here.
 
 ### Which settings take precedence?

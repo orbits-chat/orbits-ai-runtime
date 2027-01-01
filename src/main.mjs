@@ -23,13 +23,8 @@ function connect(agent, label, signal, revoked, delay = 1000) {
   ws.onopen = async () => {
     try {
       const { ready } = await session.request({ auth: { token: agent.token, protocolVersion: 1, agentId: agent.id, agentRevision: agent.revision } })
-      if (!ready.user?.isBot || (agent.id && (!ready.user.isAgent || ready.user.id !== agent.id))) {
-        invalid = true
-        ws.close()
-        return
-      }
+      if (!session.me) return
       clearTimeout(handshake)
-      session.ready(ready.user, ready.serverTime)
       delay = 1000
       ping = setInterval(() => session.request({ ping: {} }).catch(() => ws.close()), 30_000)
       console.log(`${label}: connected as @${ready.user.handle}`)

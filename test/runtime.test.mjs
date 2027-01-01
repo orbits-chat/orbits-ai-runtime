@@ -757,6 +757,40 @@ test('unmentioned participation requires a reservation, skips silently, respects
   assert.equal(s.runner.running, 0)
 })
 
+test('a personal DM in the same socket read as Ready is handled once, only after valid auth', async t => {
+  const agent = { id: '1', ownerId: '4', allowDms: true }
+  const user = { id: '1', handle: 'mine', isBot: true, isAgent: true }
+  const event = { conversationId: '2', seq: '2', senderId: '4', plain: { message: { content: { text: 'hello' } } } }
+  const ws = { readyState: WebSocket.OPEN, send() {} }
+  const s = new Session(ws, '', agent, new Runner())
+  t.after(() => s.close())
+  const auth = s.request({ auth: { agentId: agent.id } })
+  const replies = []
+  s.request = async ({ listConversations }) => listConversations
+    ? { conversations: { conversations: [{ id: '2', kind: 'DM', memberIds: ['1', '4'] }] } }
+    : { events: { events: [] } }
+  s.reply = async (id, root, stream, messages, signal, delegated, seq) => { replies.push([id, seq]) }
+  const push = { events: { events: [event] } }
+  s.frame(push)
+  assert.equal(s.seen.size, 0)
+  s.frame({ reqId: '1', ready: { user, serverTime: '123' } })
+  s.frame(push)
+  s.frame(push)
+  await auth
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(replies, [['2', '2']])
+  assert.equal(s.connectedAt, 123)
+  for (const change of [{ id: '5' }, { isBot: false }, { isAgent: false }]) {
+    const bad = new Session(ws, '', agent, new Runner())
+    const denied = bad.request({ auth: { agentId: agent.id } })
+    bad.frame({ reqId: '1', ready: { user: { ...user, ...change } } })
+    bad.frame(push)
+    await assert.rejects(denied, { cause: 'UNAUTHENTICATED' })
+    assert.equal(bad.runner.online.size, 0)
+    assert.equal(bad.seen.size, 0)
+  }
+})
+
 test('personal sessions refuse other users, tools and channels, and defer work while the runner is busy', async t => {
   const base = await fixture(t, (_req, res, body) => {
     assert.equal(body.tools, undefined)

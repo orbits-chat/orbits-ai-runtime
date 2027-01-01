@@ -299,8 +299,15 @@ export class Session {
       }, 15_000)
       this.pending.set(reqId, frame => {
         clearTimeout(timer)
-        if (!frame || frame.error) reject(new Error('Orbits request failed', { cause: frame?.error?.code }))
-        else resolve(frame)
+        if (!frame || frame.error) return reject(new Error('Orbits request failed', { cause: frame?.error?.code }))
+        if (op.auth) {
+          // A push can follow Ready in the same socket read, before the awaiting caller resumes.
+          const user = frame.ready?.user
+          if (!user?.isBot || (this.agent.id && (!user.isAgent || user.id !== this.agent.id)))
+            return reject(new Error('Unexpected agent identity', { cause: 'UNAUTHENTICATED' }))
+          this.ready(user, frame.ready.serverTime)
+        }
+        resolve(frame)
       })
     })
   }
