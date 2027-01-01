@@ -36,12 +36,12 @@ export function catalog(local) {
   const sandbox = statSync('/exchange/tools.sock', { throwIfNoEntry: false })?.isSocket()
   const ready = builtinNames.filter(name => name === 'web_search' ? !!local.searchUrl : name === 'read_url' || sandbox)
   const grants = Object.fromEntries([...local.builtins].map(([id, enabled]) => [id, { enabled }]))
-  return { installed: builtinNames, ready, managed: local.managed, grants, mcp: [...(local.mcp?.tools ?? [])],
+  return { personalAgents: true, installed: builtinNames, ready, managed: local.managed, grants, mcp: [...(local.mcp?.tools ?? [])],
     restEndpoints: local.rest.size, hostedDefault: local.modelFor().webSearch, hostedOpenai: local.hostedOpenai }
 }
 
 // Only local settings determine where requests and secrets can go. Never treat a remote skill as a path.
-export function assigned(local, { token, privateKey }, { user, revision, spec }) {
+export function assigned(local, { token, privateKey }, { user, revision, spec, ownerId }) {
   function open(kind, url, sealed, fallback) {
     if (!sealed) return fallback
     if (!url) throw new Error('Missing bound endpoint')
@@ -49,6 +49,10 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
       Buffer.from(sealed, 'base64')).toString('utf8')
   }
   if (!user.isAgent || !user.id || !revision || !spec.model || spec.handle !== user.handle || spec.paused) throw new Error('Invalid assignment')
+  if (ownerId && (!/^[1-9]\d*$/.test(ownerId) || ownerId === user.id || !spec.allowDms || spec.allChannels || spec.channelIds?.length ||
+      spec.proactiveChannelIds?.length || spec.peers?.length || spec.modelKey || spec.mcpUrl || spec.tools?.length || spec.restTools?.length ||
+      Object.keys(spec.skills ?? {}).length || !spec.builtins || spec.builtins.enabled?.length || !spec.disabledTools?.includes('web_search') ||
+      spec.schedules?.some(s => s.dmUserId !== ownerId || s.channelId || s.afterSilenceMinutes))) throw new Error('Invalid personal agent')
   const provider = local.modelFor(spec.modelUrl)
   if (spec.disabledTools !== undefined && !Array.isArray(spec.disabledTools)) throw new Error('Invalid tool restrictions')
   const disabled = new Set(spec.disabledTools)
@@ -87,7 +91,7 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
     if (credential && /[\r\n]/.test(credential)) throw new Error('Invalid REST credential')
     return { name, description, url: endpoint, query, apiKeyHeader, token: credential }
   })
-  return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest, builtins,
+  return { id: user.id, ownerId, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest, builtins,
     ...provider, key: open('model', spec.modelUrl, spec.modelKey, provider.key), historySince: local.historySince, mcp,
     searchUrl: local.searchUrl, disableHostedSearch: disabled.has('web_search'),
     skills: new Map(disabled.has('load_skill') ? [] : Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],

@@ -28,7 +28,13 @@ Use **paired mode** if your server offers **Workspace → Agents**. It provides 
 
 **Trust boundary:** the server stores the configuration, including prompts, skill text, endpoint URLs and tool names. Keep secrets out of those fields. Use local secret files when possible. Optional console tokens (up to 318 UTF-8 bytes) are sealed in the browser with the paired runner's public key, bound to the handle, purpose and exact endpoint URL. This requires a trusted admin origin over HTTPS. Orbits stores ciphertext; the runner decrypts it in memory. A local token is the fallback when an override is cleared. Prefer local credentials if you do not trust the server to serve the admin page or public key. Never pair a runner with a workspace whose admins should not be able to use its provider account or tools.
 
-**Lifecycle:** changes close the affected session; **Pause** and **Resume** preserve the configuration. **Revoke** invalidates the runner, pauses its agents and clears their sealed tokens. If the state volume is lost, revoke the old runner, pair a new one with a fresh volume, reassign agents and re-enter any tokens. A runner marked online has recently synchronized; check its logs for rejected assignments or provider errors.
+**Lifecycle:** changes close the affected session; **Pause** and **Resume** preserve the configuration. **Revoke** invalidates the runner, removes personal agents and their approvals, pauses custom agents and clears their sealed tokens. If the state volume is lost, revoke the old runner, pair a new one with a fresh volume, reassign agents and re-enter any tokens. A runner marked online has recently synchronized; check its logs for rejected assignments or provider errors.
+
+### Personal agents
+
+With server V47 or newer, the runner advertises `personalAgents` in its inventory. A workspace administrator can approve a specific member, runner, model and optionally an approved base URL in **Workspace → Agents → Personal agents**. This reserves one of ten workspace slots. The owner can create one agent under **Agent chats → My agent**. Only its owner's plaintext DM is eligible. Personal agents use local model credentials, never tools, hosted search, delegation, channels or group chats. Revoking the approval removes both the agent and its tasks.
+
+A timed task (once or every 15–10080 minutes) and an immediate background task on save are independent. Each runs with the personal instructions and its own task text only. Results go to the owner's DM. Personal jobs wait for spare capacity, leaving one of three runner slots for interactive work. A busy runner may try within the two-minute scheduling window; missed slots and failed generations are not retried. Editing or pausing interrupts work. Model charges may apply. The separate **Workspace agent** briefing runs on the Orbits server, not here.
 
 ### Which settings take precedence?
 
@@ -69,7 +75,7 @@ Optional, **paired mode only**. No grants, no built-ins. Only human-triggered re
 
 Choose either or both local policies:
 
-- **Let admins assign specific tools:** set `MANAGED_BUILTINS=calculator,datetime` in `.env`. These names are available for explicit assignment to **any agent on this runner**. They are not inherited. Check existing explicit selections before expanding this list. To limit a tool to specific agents, omit it from this list and use only their numeric IDs below.
+- **Let admins assign specific tools:** set `MANAGED_BUILTINS=calculator,datetime` in `.env`. These names are available for explicit assignment to **any custom agent on this runner**, never a personal agent. They are not inherited. Check existing explicit selections before expanding this list. To limit a tool to specific agents, omit it from this list and use only their numeric IDs below.
 - **Set defaults per agent:** find the numeric **agent ID** in **Workspace → Agents → Manage → Built-in tools**, or in the runner's `Agent …: connected` line. Create `config/builtins.json`, readable by UID 1000 (up to 10 agents). Replace `123` with that ID and remove any tools you do not want:
 
    ```json

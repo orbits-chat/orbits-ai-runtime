@@ -757,6 +757,37 @@ test('unmentioned participation requires a reservation, skips silently, respects
   assert.equal(s.runner.running, 0)
 })
 
+test('personal sessions refuse other users, tools and channels, and defer work while the runner is busy', async t => {
+  const base = await fixture(t, (_req, res, body) => {
+    assert.equal(body.tools, undefined)
+    assert.deepEqual(body.messages.slice(1).map(m => m.content), ['prepare a note'])
+    stream(res, { content: 'your note' })
+  })
+  const local = config({ RUNNER_MODE: 'paired', ORBITS_URL: env.ORBITS_URL, LLM_BASE_URL: base, ALLOW_HTTP: 'true' }).paired
+  assert.equal(catalog(local).personalAgents, true)
+  const rule = { dmUserId: '4', startAt: '60100', prompt: 'prepare a note', background: true }
+  const load = override => assigned(local, {}, { ownerId: '4', user: { id: '1', isAgent: true, handle: 'mine' }, revision: '1',
+    spec: { handle: 'mine', allowDms: true, model: 'test', builtins: {}, disabledTools: ['web_search'], schedules: [rule], ...override } })
+  for (const change of [{ disabledTools: [] }, { builtins: { enabled: ['python'] } }, { modelKey: 'key' }, { allChannels: true },
+    { peers: ['other'] }, { schedules: [{ ...rule, dmUserId: '5' }] }, { tools: ['lookup'] }]) assert.throws(() => load(change), /Invalid personal/)
+  const agent = load({}), owner = { kind: 'DM', peer: '4' }, event = { senderId: '4', plain: { message: { content: { text: 'hi' } } } }
+  assert.equal(target(agent, '1', owner, event), '0')
+  assert.equal(target(agent, '1', owner, { ...event, senderId: '8' }), undefined)
+  assert.equal(target(agent, '1', { ...owner, peer: '8' }, event), undefined)
+  const runner = new Runner(), session = new Session(null, '', agent, runner), actions = []
+  session.request = async op => { actions.push(op.agentAction); return { ok: {} } }
+  session.ready({ id: '1', handle: 'mine' }, '100')
+  t.after(() => session.close())
+  runner.running = 2
+  session.tick(60100)
+  assert.equal(actions.length, 0)
+  runner.running = 0
+  session.tick(60101)
+  for (let n = 0; n < 100 && runner.running; n++) await new Promise(resolve => setTimeout(resolve, 10))
+  session.tick(60102)
+  assert.deepEqual(actions, [{ scheduleNumber: 1, scheduledAt: '60100' }, { scheduleNumber: 1, scheduledAt: '60100', text: 'your note' }])
+})
+
 test('only the selected DM arms a follow-up, due slots run once and closing stops timers', async t => {
   const calls = []
   const base = await fixture(t, (_req, res, body) => {

@@ -26,6 +26,7 @@ export class Runner {
 export function target(agent, me, conversation, event, participating) {
   const message = event.plain?.message
   if (!message?.content?.text || event.senderId === me || !conversation || conversation.e2ee || conversation.archived) return
+  if (agent.ownerId && (conversation.kind !== 'DM' || conversation.peer !== agent.ownerId || event.senderId !== agent.ownerId)) return
   const root = threadOf(message)
   if (conversation.kind === 'DM') return agent.allowDms ? root : undefined
   if (!['GROUP', 'CHANNEL'].includes(conversation.kind) || (agent.channels && !agent.channels.includes(conversation.id))) return
@@ -98,6 +99,7 @@ async function context(session, event, mode, previous) {
   const edits = new Map(), candidates = []
   for (const e of (previous ? history : [...history, event]).toReversed()) {
     if (e.conversationId !== conversationId || (session.agent.historySince && !(Number(e.createdAt) >= session.agent.historySince))) continue
+    if (session.agent.ownerId && e.senderId !== session.me && e.senderId !== session.agent.ownerId) continue
     if (!previous && e !== event && BigInt(e.seq) >= BigInt(seq)) continue
     if (!dm && rootSeq === '0' && e !== event && !(Number(e.createdAt) >= session.connectedAt)) continue
     const change = changeOf(e)
@@ -176,6 +178,8 @@ export class Session {
       const dm = rule.dmUserId && [...this.conversations.values()].find(c => c.peer === rule.dmUserId)
       const id = follow?.conversationId ?? rule.channelId ?? dm?.id ?? `dm:${rule.dmUserId}`
       const conversation = this.conversations.get(id)
+      // Leave a slot for live conversations. Busy personal work can try again within the same grace window.
+      if (this.agent.ownerId && (rule.dmUserId !== this.agent.ownerId || this.active.size || this.runner.running >= 2)) return
       if (conversation?.archived || conversation?.e2ee || this.active.has(id) || !this.runner.take()) return
       this.attempted.set(index, at)
       const trigger = follow ? { conversationId: id, triggerSeq: follow.seq } : { scheduledAt: String(at) }
@@ -224,8 +228,10 @@ export class Session {
         }
         messages.push({ role: 'user', content: rule.prompt })
       }
-      messages[0].content += '\n\nDecide whether to post. Return exactly one of these formats:\nPOST: <finished message in the conversation language>\nSKIP\n' +
-        'Choose SKIP if not useful or conditions are unmet. Text without the literal POST: prefix is discarded. Never print a tool call.'
+      messages[0].content += this.agent.ownerId
+        ? '\n\nComplete this task for your owner now. Return the result directly in their language. You have no tools or access to other conversations. Do not claim to perform external actions.'
+        : '\n\nDecide whether to post. Return exactly one of these formats:\nPOST: <finished message in the conversation language>\nSKIP\n' +
+          'Choose SKIP if not useful or conditions are unmet. Text without the literal POST: prefix is discarded. Never print a tool call.'
       const agent = { ...this.agent, builtins: [] }
       if (event || rule?.afterSilenceMinutes) Object.assign(agent, { noTools: true, mcp: undefined, rest: [], skills: new Map() })
       signal.throwIfAborted()
@@ -234,7 +240,7 @@ export class Session {
         output += chunk
         if (Buffer.byteLength(output) > 16_384) return
       }
-      const text = /^POST:\s*([\s\S]+)$/.exec(output.trim())?.[1].trim()
+      const text = this.agent.ownerId ? output.trim() : /^POST:\s*([\s\S]+)$/.exec(output.trim())?.[1].trim()
       if (missingAnswer(text) || /^(?:SKIP$|\/(?:browse|web_search)\s*\{)/i.test(text) || signal.aborted) return
       const { sendResult } = await this.request({ agentAction: { ...action, text } })
       if (event && !this.agent.replyInChannel) this.trackThread(id, event.seq)

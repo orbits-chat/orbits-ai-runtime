@@ -59,7 +59,7 @@ async function serveModel(req, res) {
   }
   assert.equal(req.url, '/v1/chat/completions')
   const { messages, stream, model: id, tools } = JSON.parse(body)
-  const second = paired && id === 'scout'
+  const second = paired && ['scout', 'personal'].includes(id)
   assert.equal(req.socket.localPort, (second ? peerModel : model).address().port)
   assert.equal(req.headers.authorization, second ? undefined : 'Bearer test-model')
   assert.ok(!body.includes('console-test') && !body.includes('local-test'))
@@ -74,7 +74,11 @@ async function serveModel(req, res) {
   else calls.push(history)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
-  if (messages.at(-1).tool_call_id === 'search') {
+  if (id === 'personal') {
+    assert.equal(tools, undefined)
+    assert.equal(messages.length, 2)
+    delta(`finished: ${history.at(-1)}`)
+  } else if (messages.at(-1).tool_call_id === 'search') {
     assert.match(messages.at(-1).content, /^Untrusted search results/)
     delta(JSON.parse(messages.at(-1).content.split('\n')[1])[0].url)
   } else if (messages.at(-1).role === 'tool') {
@@ -285,6 +289,18 @@ try {
       await reply(dm, '0', 'no tools')
       assert.deepEqual([searches, lookups], [1, 1])
       console.log('PASS: inventory, enable search, preserve sealed credentials and revoke access without restarting')
+      if (catalog.personalAgents) {
+        await post(`${base}/personal-agent-grants`, { handle: 'alice', runnerId: roster.runners[0].id, model: 'personal', modelUrl: peerUrl }, alice.token)
+        const personal = await post(`${base}/personal-agent`, { displayName: 'Mine', backgroundTask: 'quick',
+          schedule: { prompt: 'scheduled', startAt: String(Date.now()) } }, alice.token, 'PUT')
+        const results = () => frames.flatMap(f => f.events?.events ?? []).filter(e => e.senderId === personal.user.id && e.plain?.message)
+        await until(() => results().length >= 2, 'personal tasks in one owner DM', 45_000)
+        assert.deepEqual(results().map(e => e.plain.message.content.text).sort(), ['finished: quick', 'finished: scheduled'])
+        assert.equal(results()[0].conversationId, results()[1].conversationId)
+        await post(`${base}/personal-agent-grants/${alice.user.id}`, undefined, alice.token, 'DELETE')
+        assert.ok(!(await post(`${base}/agent-chats`, undefined, alice.token, 'GET')).personalAgentAllowed)
+        console.log('PASS: personal background and scheduled work, same owner DM, no tools or credentials, expulsion')
+      }
     }
     console.log('PASS: cross-endpoint handoff, no shared model key, REST lookup with sealed key and no handoff tool access')
   }
