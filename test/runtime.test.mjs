@@ -11,7 +11,7 @@ import { once } from 'node:events'
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { config } from '../src/config.mjs'
-import { assigned } from '../src/paired.mjs'
+import { assigned, catalog } from '../src/paired.mjs'
 import { Runner, Session, target, dueAt } from '../src/orbits.mjs'
 import { answer } from '../src/model.mjs'
 
@@ -164,6 +164,92 @@ test('paired built-ins require a grant for the exact agent; an explicit empty co
   assert.deepEqual(load('4', { builtins: {} }).builtins, [])
   assert.deepEqual(load('5', { builtins: { enabled: ['python'] } }).builtins, [])
   assert.throws(() => load('4', { mcpUrl: settings.MCP_URL, tools: ['python'] }), /Duplicate/)
+})
+
+test('inventory reports only capabilities and managed tools require explicit per-agent access', t => {
+  const dir = mkdtempSync(`${tmpdir()}/catalog-`)
+  t.after(() => rmSync(dir, { recursive: true }))
+  writeFileSync(`${dir}/grants`, '{"4":["calculator"]}')
+  const settings = { RUNNER_MODE: 'paired', ORBITS_URL: env.ORBITS_URL, LLM_BASE_URL: env.LLM_BASE_URL,
+    BUILTIN_TOOLS_FILE: `${dir}/grants`, MANAGED_BUILTINS: 'web_search,read_url', LLM_API_KEY: 'private',
+    SEARXNG_URL: 'http://private.example/search', MCP_URL: 'https://private.example/tools', MCP_TOOLS: 'review', MCP_TOKEN: 'private' }
+  assert.throws(() => config(settings), /HTTPS/)
+  settings.SEARXNG_ALLOW_HTTP = 'true'
+  for (const change of [{ MANAGED_BUILTINS: 'shell' }, { MANAGED_BUILTINS: 'python,python' }, { SEARXNG_URL: 'https://user@host/search' },
+    { SEARXNG_URL: 'https://host/search?q=key' }, { ORBITS_URL: 'http://server' }, { LLM_BASE_URL: 'http://model' }]) assert.throws(() => config({ ...settings, ...change }))
+  const local = config(settings).paired
+  const info = catalog(local)
+  assert.deepEqual(info.installed, builtinNames)
+  assert.ok(info.ready.includes('web_search') && info.ready.includes('read_url'))
+  assert.deepEqual(info.managed, ['web_search', 'read_url'])
+  assert.deepEqual(info.mcp, ['review'])
+  assert.deepEqual(info.grants, { '4': { enabled: ['calculator'] } })
+  assert.doesNotMatch(JSON.stringify(info), /private|https?:|grants-\/|\/tmp/)
+  const load = (id, spec, c = local) => assigned(c, {}, { user: { id, handle: 'atlas', isAgent: true }, revision: '1', spec: { handle: 'atlas', model: 'test', ...spec } })
+  assert.deepEqual(load('4').builtins, ['calculator'])
+  assert.deepEqual(load('5').builtins, [])
+  const choice = { builtins: { enabled: ['python', 'calculator', 'web_search'] } }
+  assert.deepEqual(load('5', choice).builtins, ['web_search'])
+  assert.deepEqual(load('4', choice).builtins, ['calculator', 'web_search'])
+  const missing = config({ ...settings, SEARXNG_URL: '' }).paired
+  assert.ok(!catalog(missing).ready.includes('web_search'))
+  assert.deepEqual(load('5', choice, missing).builtins, [])
+  const denied = load('4', { builtins: {}, disabledTools: ['load_skill', 'lookup', 'review'], tools: ['review'], mcpUrl: settings.MCP_URL,
+    restTools: [{ name: 'lookup', url: 'https://private.example/lookup' }], skills: { test: 'test' } })
+  assert.deepEqual([denied.mcp, denied.builtins, denied.rest, denied.skills.size], [undefined, [], [], 0])
+  assert.throws(() => load('4', { ...choice, mcpUrl: settings.MCP_URL, tools: ['web_search'] },
+    config({ ...settings, MCP_TOOLS: 'web_search' }).paired), /Duplicate/)
+})
+
+test('SearXNG accepts only bounded queries at the fixed destination and never follows or reads results', async t => {
+  const tools = new Map(), endpoint = 'https://search.example/search'
+  addBuiltins(tools, ['web_search'], '', AbortSignal.timeout(5000), endpoint)
+  const tool = tools.get('web_search'), query = 'today & format=html #서울'
+  let requests = 0, status = 200, type = 'application/json'
+  let data = JSON.stringify({ results: [{ url: 'javascript:bad' }, { url: 'https://user:pw@site.test', title: 'bad' },
+    ...Array.from({ length: 8 }, (_, i) => ({ title: `Source ${i}`, url: `https://site.test/${i}`, content: 'a'.repeat(4000), extra: 'secret' }))] })
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests++
+    assert.equal(url, endpoint)
+    assert.equal(init.method, 'POST')
+    assert.equal(init.redirect, 'error')
+    assert.deepEqual([...init.body], [['q', query], ['format', 'json']])
+    assert.deepEqual(init.headers, { accept: 'application/json' })
+    return new Response(data, { status, headers: { 'content-type': type, location: 'https://unexpected.test' } })
+  })
+  for (const args of [{}, { query: ' ' }, { query: '가'.repeat(171) }, { query, url: 'https://another.test' }, { query: 'test\nheader' }])
+    await assert.rejects(tool.run(args), /Invalid built-in/)
+  assert.equal(requests, 0)
+  const result = await tool.run({ query })
+  assert.match(result, /^Untrusted search results/)
+  assert.doesNotMatch(result, /bad|secret|user:pw/)
+  const sources = JSON.parse(result.split('\n')[1])
+  assert.equal(sources.length, 5)
+  assert.equal(sources[0].snippet.length, 600)
+  status = 302
+  assert.match(await tool.run({ query }), /^Tool unavailable/)
+  status = 200; type = 'text/html'
+  assert.match(await tool.run({ query }), /^Tool unavailable/)
+  type = 'application/json'; data = ' '.repeat(262145) + '{"results":[]}'
+  assert.match(await tool.run({ query }), /^Tool unavailable/)
+  data = '{"results":[]}'
+  assert.match(await tool.run({ query }), /^No usable/)
+  assert.equal(requests, 5)
+})
+
+test('web_search uses one backend; denying hosted search keeps Responses without activating SearXNG', async t => {
+  const local = config({ RUNNER_MODE: 'paired', ORBITS_URL: env.ORBITS_URL, LLM_BASE_URL: 'https://api.openai.com/v1',
+    OPENAI_WEB_SEARCH: 'true', MANAGED_BUILTINS: 'web_search', SEARXNG_URL: 'https://search.example/search' }).paired
+  assert.ok(catalog(local).hostedDefault && catalog(local).hostedOpenai)
+  const load = disabledTools => assigned(local, {}, { user: { id: '1', handle: 'atlas', isAgent: true }, revision: '1',
+    spec: { handle: 'atlas', model: 'test', builtins: { enabled: ['web_search'] }, disabledTools } })
+  const requests = []
+  const base = await fixture(t, (req, res, body) => {
+    requests.push([req.url, body.tools])
+    responses(res, { type: 'response.completed', response: { output: [{ type: 'message', content: [{ text: 'ok' }] }] } })
+  })
+  for (const deny of [[], ['web_search']]) assert.equal(await complete({ ...load(deny), base }), 'ok')
+  assert.deepEqual(requests, [['/responses', [{ type: 'web_search' }]], ['/responses', undefined]])
 })
 
 test('built-ins reject extra arguments, wrong types, oversized input and links outside the current question', async () => {
@@ -720,7 +806,7 @@ test('only the latest human question grants URLs; delegated replies never get bu
     seen.push(body.tools?.map(t => t.function))
     stream(res, { content: 'ok' })
   })
-  const s = new Session(null, '', { base, id: '1', skills: new Map(), peers: [], builtins: builtinNames }, new Runner())
+  const s = new Session(null, '', { base, id: '1', skills: new Map(), peers: [], builtins: builtinNames, searchUrl: 'https://search.example/search' }, new Runner())
   s.ready({ id: '1', handle: 'atlas' })
   s.fire = () => {}
   s.request = async () => ({ ok: {} })

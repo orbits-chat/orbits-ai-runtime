@@ -28,6 +28,7 @@ services:
     depends_on: [orbits]
     environment:
       PAIRED: ${PAIRED:-0}
+      REQUIRE_CATALOG: ${REQUIRE_CATALOG:-}
     tmpfs: [/tmp]
     volumes: ["./:/app/test:ro"]
     command: [node, test/e2e.mjs]

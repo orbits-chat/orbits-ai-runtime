@@ -18,8 +18,8 @@ async function until(find, name, timeout = 10_000) {
   }
   throw new Error(`Timed out waiting for ${name}`)
 }
-async function post(path, body, token) {
-  const res = await fetch(origin + path, { method: 'POST', headers: { accept: 'application/json', 'content-type': 'application/json',
+async function post(path, body, token, method = 'POST') {
+  const res = await fetch(origin + path, { method, headers: { accept: 'application/json', 'content-type': 'application/json',
     ...(token && { authorization: `Bearer ${token}` }) }, body: JSON.stringify(body) })
   const json = await res.json()
   assert.ok(res.ok && !json.error, `${path}: ${json.message ?? json.error?.code ?? res.status}`)
@@ -38,7 +38,7 @@ const rpc = body => post('/v1/rpc', body, alice.token)
 const create = async kind => (await rpc({ createConversation: { workspaceId: workspace.id, kind, name: kind === 'DM' ? '' : 'general', memberIds: kind === 'DM' ? [botId] : [botId, scoutId] } })).conversations.conversations[0].id
 const calls = [], automationCalls = [], discussion = []
 let proactiveId, proactiveChannel
-let lookups = 0
+let lookups = 0, searches = 0, catalog
 async function serveModel(req, res) {
   if (req.method === 'GET') {
     assert.equal(req.url, '/v1/issue?id=A%26B')
@@ -47,9 +47,17 @@ async function serveModel(req, res) {
     lookups++
     return res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ready"}')
   }
-  assert.equal(req.url, '/v1/chat/completions')
   let body = ''
   for await (const chunk of req) body += chunk
+  if (req.url === '/v1/search') {
+    assert.equal(req.method, 'POST')
+    assert.equal(req.headers.authorization, undefined)
+    assert.equal(req.headers['x-api-key'], undefined)
+    assert.equal(body, 'q=public+test&format=json')
+    searches++
+    return res.writeHead(200, { 'content-type': 'application/json' }).end('{"results":[{"url":"https://example.org/","title":"Example"}]}')
+  }
+  assert.equal(req.url, '/v1/chat/completions')
   const { messages, stream, model: id, tools } = JSON.parse(body)
   const second = paired && id === 'scout'
   assert.equal(req.socket.localPort, (second ? peerModel : model).address().port)
@@ -66,8 +74,19 @@ async function serveModel(req, res) {
   else calls.push(history)
   res.writeHead(200, { 'content-type': 'text/event-stream' })
   const delta = content => res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
-  if (messages.at(-1).role === 'tool') {
+  if (messages.at(-1).tool_call_id === 'search') {
+    assert.match(messages.at(-1).content, /^Untrusted search results/)
+    delta(JSON.parse(messages.at(-1).content.split('\n')[1])[0].url)
+  } else if (messages.at(-1).role === 'tool') {
     delta(JSON.parse(messages.at(-1).content).status)
+  } else if (history.at(-1) === 'search') {
+    assert.deepEqual(tools.map(t => t.function.name), ['web_search'])
+    const fn = { name: 'web_search', arguments: JSON.stringify({ query: 'public test' }) }
+    const call = { index: 0, id: 'search', function: fn }
+    res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n\n`)
+  } else if (history.at(-1) === 'revoked') {
+    assert.equal(tools, undefined)
+    delta('no tools')
   } else if (history.at(-1) === 'lookup') {
     assert.equal(tools[0].function.name, 'issue_status')
     const fn = { name: 'issue_status', arguments: JSON.stringify({ id: 'A&B' }) }
@@ -77,6 +96,7 @@ async function serveModel(req, res) {
     assert.equal(tools, undefined)
     delta(`POST: ${id} ${history.at(-1) === 'continue here' ? 'first' : 'second'}`)
   } else if (automation) {
+    if (history.at(-1) !== 'question' && history.at(-1) !== '@nova hello') assert.ok(!tools?.some(t => t.function.name === 'web_search'))
     const task = history.at(-1)
     delta(history[0].includes('POST:') ? `POST: ${task}` : `answer: ${task}`)
   } else if (messages.at(-1).content.includes('delegate')) {
@@ -103,6 +123,7 @@ if (paired) {
 }
 const mode = paired ? {
   LLM_ENDPOINTS_FILE: '/tmp/models.json', LLM_API_KEY: 'default-only',
+  MANAGED_BUILTINS: 'web_search', SEARXNG_URL: `${modelUrl}/search`, SEARXNG_ALLOW_HTTP: 'true',
   REST_ENDPOINTS_FILE: '/tmp/endpoints.json', ISSUE_KEY: 'local-test',
   RUNNER_MODE: 'paired', RUNNER_STATE_FILE: '/tmp/runner.json',
   RUNNER_CODE: (await post(`${base}/agent-runners`, { name: 'e2e' }, alice.token)).code
@@ -133,8 +154,18 @@ try {
   client.send(JSON.stringify({ reqId: '1', auth: { token: alice.token, protocolVersion: 1 } }))
   if (paired) {
     await until(() => output.includes('Paired.'), 'runner pairing')
-    const registry = await fetch(origin + base + '/agents', { headers: { accept: 'application/json', authorization: `Bearer ${alice.token}` } }).then(r => r.json())
+    const registry = await until(async () => {
+      const result = await post(`${base}/agents`, undefined, alice.token, 'GET')
+      return (result.runners[0].catalog || !process.env.REQUIRE_CATALOG) && result
+    }, 'runner inventory')
     const { id, publicKey } = registry.runners[0]
+    catalog = registry.runners[0].catalog
+    if (catalog) {
+      assert.deepEqual(catalog.managed, ['web_search'])
+      assert.ok(catalog.ready.includes('web_search'))
+      assert.equal(catalog.restEndpoints, 1)
+      assert.ok(!JSON.stringify(catalog).includes('http:'))
+    }
     const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), type: 'spki', format: 'der' })
     async function add(handle, peer, options = {}) {
       const modelKey = publicEncrypt({ key, oaepHash: 'sha256', oaepLabel: Buffer.from(`orbits-agent-v1:model:${handle}:${modelUrl}`) }, Buffer.from('test-model')).toString('base64')
@@ -148,7 +179,8 @@ try {
     }
     botId = await add('atlas', 'scout')
     proactiveChannel = (await rpc({ createConversation: { workspaceId: workspace.id, kind: 'CHANNEL', name: 'briefings' } })).conversations.conversations[0].id
-    const participation = { replyInChannel: true, proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5 }
+    const participation = { replyInChannel: true, proactiveChannelIds: [proactiveChannel], proactiveIntervalMinutes: 5,
+      builtins: catalog ? { enabled: ['web_search'] } : undefined }
     scoutId = await add('scout', 'atlas', { ...participation, peers: ['atlas', 'nova'], modelUrl: peerUrl, modelKey: undefined })
     const startAt = String(Date.now() - 1000)
     proactiveId = await add('nova', 'scout', { ...participation, allChannels: false, channelIds: [proactiveChannel], replyIntervalSeconds: 60,
@@ -235,6 +267,25 @@ try {
     await send(dm, 'lookup')
     await reply(dm, '0', 'ready')
     assert.equal(lookups, 1)
+    if (catalog) {
+      const roster = await post(`${base}/agents`, undefined, alice.token, 'GET')
+      const atlas = roster.agents.find(a => a.user.id === botId)
+      const change = async (revision, enabled) => {
+        const before = output.split('connected as @atlas').length
+        const saved = await post(`${base}/agents/${botId}/tools`, { revision, builtins: { enabled }, disabledTools: ['issue_status'] }, alice.token, 'PUT')
+        assert.equal(saved.spec.restTools[0].key, atlas.spec.restTools[0].key)
+        await until(() => output.split('connected as @atlas').length > before, 'permissions synchronized', 30_000)
+        return saved.revision
+      }
+      const revision = await change(atlas.revision, ['web_search'])
+      await send(dm, 'search')
+      await reply(dm, '0', 'https://example.org/')
+      await change(revision, [])
+      await send(dm, 'revoked')
+      await reply(dm, '0', 'no tools')
+      assert.deepEqual([searches, lookups], [1, 1])
+      console.log('PASS: inventory, enable search, preserve sealed credentials and revoke access without restarting')
+    }
     console.log('PASS: cross-endpoint handoff, no shared model key, REST lookup with sealed key and no handoff tool access')
   }
   console.log(`PASS: ${paired ? 'paired agents with sealed keys' : 'legacy bots'}, DM, mention, thread isolation, live delta, Stop, persisted partial answer and one-hop handoff`)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { generateKeyPairSync, privateDecrypt } from 'node:crypto'
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { builtinNames } from './builtins.mjs'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 async function post(origin, path, body, token) {
@@ -30,6 +31,15 @@ async function credentials(origin, { state, code }) {
   return saved
 }
 
+// Report only names and policy. A socket or configured service is not a guarantee of a successful call.
+export function catalog(local) {
+  const sandbox = statSync('/exchange/tools.sock', { throwIfNoEntry: false })?.isSocket()
+  const ready = builtinNames.filter(name => name === 'web_search' ? !!local.searchUrl : name === 'read_url' || sandbox)
+  const grants = Object.fromEntries([...local.builtins].map(([id, enabled]) => [id, { enabled }]))
+  return { installed: builtinNames, ready, managed: local.managed, grants, mcp: [...(local.mcp?.tools ?? [])],
+    restEndpoints: local.rest.size, hostedDefault: local.modelFor().webSearch, hostedOpenai: local.hostedOpenai }
+}
+
 // Only local settings determine where requests and secrets can go. Never treat a remote skill as a path.
 export function assigned(local, { token, privateKey }, { user, revision, spec }) {
   function open(kind, url, sealed, fallback) {
@@ -40,23 +50,30 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
   }
   if (!user.isAgent || !user.id || !revision || !spec.model || spec.handle !== user.handle || spec.paused) throw new Error('Invalid assignment')
   const provider = local.modelFor(spec.modelUrl)
+  if (spec.disabledTools !== undefined && !Array.isArray(spec.disabledTools)) throw new Error('Invalid tool restrictions')
+  const disabled = new Set(spec.disabledTools)
+  const mcpTools = (spec.tools ?? []).filter(name => !disabled.has(name))
   let mcp
-  if (spec.mcpUrl) {
-    if (!local.mcp || new URL(spec.mcpUrl).href !== local.mcp.url.href || !spec.tools?.length ||
-        !spec.tools.every(name => local.mcp.tools.has(name))) throw new Error('MCP endpoint or tool not approved')
-    mcp = { url: local.mcp.url, tools: new Set(spec.tools), token: open('mcp', spec.mcpUrl, spec.mcpKey, local.mcp.token) }
+  if (spec.mcpUrl && !spec.tools?.length) throw new Error('MCP tools required')
+  if (mcpTools.length) {
+    if (!local.mcp || !spec.mcpUrl || new URL(spec.mcpUrl).href !== local.mcp.url.href ||
+        !mcpTools.every(name => local.mcp.tools.has(name))) throw new Error('MCP endpoint or tool not approved')
+    mcp = { url: local.mcp.url, tools: new Set(mcpTools), token: open('mcp', spec.mcpUrl, spec.mcpKey, local.mcp.token) }
   }
   const grants = local.builtins.get(user.id) ?? []
   const enabled = spec.builtins === undefined ? grants : (spec.builtins?.enabled ?? [])
   if (!Array.isArray(enabled)) throw new Error('Invalid built-in tools')
-  const builtins = grants.filter(name => enabled.includes(name))
-  const names = new Set(['load_skill', 'web_search', ...(spec.tools ?? [])])
+  const builtins = [...new Set([...grants, ...local.managed])].filter(name => enabled.includes(name) &&
+    (name !== 'web_search' || (local.searchUrl && !provider.webSearch)))
+  const names = new Set(['load_skill', ...mcpTools])
+  if (provider.webSearch && names.has('web_search')) throw new Error('Duplicate tool name')
   for (const name of builtins) {
     if (names.has(name)) throw new Error('Duplicate tool name')
     names.add(name)
   }
+  names.add('web_search')
   if ((spec.restTools?.length ?? 0) > 8) throw new Error('Too many REST tools')
-  const rest = (spec.restTools ?? []).map(({ name, description, url, query = [], apiKeyHeader = false, key }) => {
+  const rest = (spec.restTools ?? []).filter(tool => !disabled.has(tool.name)).map(({ name, description, url, query = [], apiKeyHeader = false, key }) => {
     const endpoint = new URL(url).href
     const approved = local.rest.get(endpoint)
     if (!approved || typeof name !== 'string' || !/^[\w-]{1,64}$/.test(name) || names.has(name) ||
@@ -72,7 +89,8 @@ export function assigned(local, { token, privateKey }, { user, revision, spec })
   })
   return { id: user.id, revision, token, model: spec.model, system: spec.systemPrompt ?? '', rest, builtins,
     ...provider, key: open('model', spec.modelUrl, spec.modelKey, provider.key), historySince: local.historySince, mcp,
-    skills: new Map(Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
+    searchUrl: local.searchUrl, disableHostedSearch: disabled.has('web_search'),
+    skills: new Map(disabled.has('load_skill') ? [] : Object.entries(spec.skills ?? {})), peers: spec.peers ?? [],
     replyInChannel: Boolean(spec.replyInChannel), replyIntervalSeconds: spec.replyIntervalSeconds ?? 0,
     proactiveChannels: spec.proactiveChannelIds ?? [], proactiveIntervalMinutes: spec.proactiveIntervalMinutes ?? 0,
     schedules: spec.schedules ?? [],
@@ -90,7 +108,7 @@ export async function follow(origin, local, start) {
   }
   while (true) {
     try {
-      const roster = await post(origin, 'sync', { revision }, saved.token)
+      const roster = await post(origin, 'sync', { revision, catalog: catalog(local) }, saved.token)
       lastSync = Date.now()
       if (roster.disabled) stopAll()
       else if (!roster.unchanged) {

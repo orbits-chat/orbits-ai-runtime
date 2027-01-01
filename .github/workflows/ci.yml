@@ -26,6 +26,12 @@ jobs:
         env:
           PAIRED: '1'
           ORBITS_TEST_IMAGE: ghcr.io/orbits-chat/orbits:sha-189ccf7
+      - name: Runner inventory, search and tool access changes
+        run: ./test/e2e.sh
+        env:
+          PAIRED: '1'
+          REQUIRE_CATALOG: '1'
+          ORBITS_TEST_IMAGE: ghcr.io/orbits-chat/orbits:sha-015bb75
   image:
     needs: test
     if: github.event_name == 'push'

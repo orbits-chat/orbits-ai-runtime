@@ -1,7 +1,7 @@
 services:
   sandbox:
     extends: { file: ../compose.sandbox.yaml, service: sandbox }
-    image: orbits-ai-runtime:sandbox-local
+    image: ${TEST_SANDBOX_IMAGE:-orbits-ai-runtime:sandbox-local}
   check:
     image: ${TEST_RUNTIME_IMAGE:-orbits-ai-runtime:local}
     depends_on:

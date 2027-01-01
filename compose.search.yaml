@@ -1,0 +1,36 @@
+# Optional private SearXNG service. No published ports, runner secrets or state.
+services:
+  runner:
+    environment:
+      SEARXNG_URL: http://search:8080/search
+      SEARXNG_ALLOW_HTTP: "true"
+    depends_on:
+      search: { condition: service_healthy }
+  search:
+    image: searxng/searxng@sha256:98cd9865379b7e9140baffe5f2f6682a707ace5360c1f8dc4b47ae94f3790fa8
+    user: "977:977"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: on-failure:3
+    mem_limit: 512m
+    cpus: 1
+    volumes: ["./search/settings.yml:/etc/searxng/settings.yml:ro"]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/searxng:rw,noexec,nosuid,nodev,size=32m,uid=977,gid=977
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        SEARXNG_SECRET=$$(head -c 36 /dev/urandom | base64)
+        export SEARXNG_SECRET
+        exec /usr/local/searxng/entrypoint.sh
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      start_interval: 2s
+      start_period: 30s
+      timeout: 3s
+    logging:
+      driver: none

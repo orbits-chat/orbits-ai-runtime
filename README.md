@@ -39,8 +39,8 @@ In paired mode, the runner reads its environment and mounted files at startup. I
 | Model ID, prompt, skills, permissions, peers and automation | Workspace Admin. `LLM_MODEL` and `SYSTEM_PROMPT` are for bot mode only. |
 | Model, MCP and REST credentials | A saved per-agent token overrides the corresponding local key. A blank field preserves a saved token; **Clear saved token** restores the local fallback. An invalid saved token is not retried with a different credential. |
 | Model, MCP and REST destinations and permissions | The local `LLM_BASE_URL`, `LLM_ENDPOINTS_FILE`, `MCP_URL`, `MCP_TOOLS` and `REST_ENDPOINTS_FILE` constrain the assignment. A local grant alone does not enable MCP or REST. Unapproved settings prevent that agent from connecting, even if the console saved them. |
-| Built-in tools | `BUILTIN_TOOLS_FILE` grants tools per numeric agent ID. With **Use runner defaults** or an older server, these grants are active. Otherwise the console selection narrows them. No grants by default. |
-| Hosted search, history cutoff and HTTP policy | Runner only. `HISTORY_SINCE` applies to every model. `OPENAI_WEB_SEARCH` applies to the default endpoint. Additional endpoints can set `webSearch` and override `ALLOW_HTTP` with `allowHttp`. |
+| Built-in tools | **Use runner defaults** inherits only `BUILTIN_TOOLS_FILE` grants for this numeric agent ID. An explicit selection can use these plus `MANAGED_BUILTINS`. No grants by default. |
+| Hosted search, history cutoff and HTTP policy | `HISTORY_SINCE` applies to every model. `OPENAI_WEB_SEARCH` applies to the default endpoint. Additional endpoints can set `webSearch` and override `ALLOW_HTTP` with `allowHttp`. Admins can disable hosted search per agent, never turn it on against local policy. |
 
 After changing local files or environment variables, run `docker compose up -d --force-recreate runner` without deleting the state volume. No new pairing code is needed.
 
@@ -65,20 +65,25 @@ Keep `LLM_BASE_URL` as the default. For example, to run OpenAI and a LAN model s
 
 Optional, **paired mode only**. No grants, no built-ins. Only human-triggered replies (DMs, mentions and replies in participating threads) can use these tools. They share the three-call answer budget with hosted search and other tools. Delegation, unmentioned participation, scheduled posts and quiet follow-ups never receive built-ins.
 
-1. Find the numeric **agent ID** in **Workspace → Agents → Manage → Built-in tools**, or in the runner's `Agent …: connected` line. Create `config/builtins.json`, readable by UID 1000. Replace `123` with that ID and remove any tools you do not want:
+**Workspace → Agents → Tool management** shows the last inventory received from each runner. Update both sides first (server migration V46). The report contains built-in names and local permissions, prerequisite status, MCP allowlisted names, a count of approved REST destinations and hosted search flags. No endpoints, tokens, function bodies, queries or results are reported. A configured endpoint or sandbox socket is not a health check. MCP must still pass read-only discovery. Name and configure MCP, REST and Markdown tools in **Manage** before toggling them here. Disabling a configured tool preserves its credentials and settings. Legacy runners do not receive agents with restrictions they cannot enforce.
+
+Choose either or both local policies:
+
+- **Let admins assign specific tools:** set `MANAGED_BUILTINS=calculator,datetime` in `.env`. These names are available for explicit assignment to **any agent on this runner**. They are not inherited. Check existing explicit selections before expanding this list. To limit a tool to specific agents, omit it from this list and use only their numeric IDs below.
+- **Set defaults per agent:** find the numeric **agent ID** in **Workspace → Agents → Manage → Built-in tools**, or in the runner's `Agent …: connected` line. Create `config/builtins.json`, readable by UID 1000 (up to 10 agents). Replace `123` with that ID and remove any tools you do not want:
 
    ```json
    { "123": ["calculator", "datetime", "unit_convert", "data_analysis", "python", "read_url"] }
    ```
 
-2. In the checkout, add the following to `.env` and run `docker compose up -d --wait`. On Linux the second line selects the additional [sandbox service](compose.sandbox.yaml). For `read_url` alone omit that line. To build the matching sandbox locally, run `docker build --target sandbox -t orbits-ai-runtime:sandbox-local .` and set `SANDBOX_IMAGE=orbits-ai-runtime:sandbox-local` before starting. Otherwise use the matching `sandbox-edge` or `sandbox-sha-…` tag, preferably pinned by digest.
+In the checkout, add the following to `.env` (omit the first line for managed-only setups). On Linux the second line selects the additional [sandbox service](compose.sandbox.yaml). Omit it if using only `read_url` or [SearXNG](#searxng-search). To build the matching sandbox locally, run `docker build --target sandbox -t orbits-ai-runtime:sandbox-local .` and set `SANDBOX_IMAGE=orbits-ai-runtime:sandbox-local` before starting. Otherwise use the matching `sandbox-edge` or `sandbox-sha-…` tag, preferably pinned by digest.
 
-   ```dotenv
-   BUILTIN_TOOLS_FILE=/config/builtins.json
-   COMPOSE_FILE=compose.yaml:compose.sandbox.yaml
-   ```
+```dotenv
+BUILTIN_TOOLS_FILE=/config/builtins.json
+COMPOSE_FILE=compose.yaml:compose.sandbox.yaml
+```
 
-3. Recreate the runner after changing the file. On servers with `AgentSpec.builtins`, uncheck **Use runner defaults** to select a subset. An explicitly empty selection denies all. Older servers inherit the local grants, so remove local entries to revoke access permanently. Avoid name conflicts with MCP or REST tools. Always review grants when pairing with another server.
+Run `docker compose up -d --wait` and recreate the runner if only a mounted file changed. Refresh **Tool management** and select the agent. Uncheck **Use runner defaults**, select the desired tools and save. An explicitly empty selection denies all built-ins. Servers without `AgentSpec.builtins` inherit local defaults. Remove local grants to revoke access permanently. Avoid name conflicts with MCP or REST tools. Always review grants when pairing with another server.
 
 | Tool | Input and limits |
 |---|---|
@@ -88,10 +93,71 @@ Optional, **paired mode only**. No grants, no built-ins. Only human-triggered re
 | `data_analysis` | Inline CSV with headers or a JSON array, up to 2,000 rows. Column overview or numeric count, missing values, sum, range, mean, median and population standard deviation. No file access. |
 | `python` | Short calculations with `print()` and `bar_chart(dict)` for text charts. Limited built-ins and imports: `math`, `statistics`, `decimal.Decimal`, `itertools`, `json.loads` and `json.dumps`. No shell, files, package installs or network. |
 | `read_url` | One of up to eight explicit HTTPS links in the **current question**, not model-generated destinations or links in earlier messages or pages. GET on port 443, public IPv4 DNS only, no redirects, authentication, cookies or JavaScript. UTF-8 plain text/HTML, 256 KiB download, 16,000 characters of extracted text, 10 seconds. |
+| `web_search` | [SearXNG](#searxng-search) query up to 512 UTF-8 bytes; up to five HTTPS links with titles and snippets. Does not fetch pages or expand `read_url` permissions. |
 
 The first five tools use a **separate** non-root Linux container with no network, credentials, runner state, host directories or Docker socket. Only a Unix socket is shared. Each call uses a fresh worker, with a 10-second deadline, 16 KiB input and output limits, and a 256 MiB / 1 CPU container budget. The sandbox handles one request at a time. Python loads a syscall allowlist before running code; if unavailable the call fails. Never run the worker directly on a host or install it in the runner. Containers share the host kernel: keep it patched and use a dedicated VM for untrusted workloads.
 
 Tool arguments can contain conversation data; results go to the model and can appear in replies. Website operators see requested paths, queries and the runner's public address. Never send private links or credentials. Page text can contain malicious instructions. Restrict outbound access at the network boundary too, especially if public IPs route to private services.
+
+## SearXNG search
+
+For a paired model with structured Chat Completions tool calls (for example GPT-OSS), choose **one** of these setups on the runner host. Neither requires an OpenAI key.
+
+- **Private sidecar:** add the following to `.env` on Linux. Keep any existing list entries; when using the sandbox, use `compose.yaml:compose.sandbox.yaml:compose.search.yaml`. The [search overlay](compose.search.yaml) uses a pinned SearXNG image, enables JSON, publishes no ports and shares no credentials or state with the runner. It needs outbound Internet access. The sandbox stays offline.
+
+  ```dotenv
+  MANAGED_BUILTINS=web_search
+  COMPOSE_FILE=compose.yaml:compose.search.yaml
+  ```
+
+- **Existing service:** instead of the search overlay, set `SEARXNG_URL=https://search.example.com/search` and enable `json` under `search.formats` on that service. Set `MANAGED_BUILTINS=web_search` or grant by ID. Only `SEARXNG_ALLOW_HTTP=true` permits a trusted private HTTP search endpoint. Never put credentials in the URL.
+
+Run `docker compose up -d --wait`. Refresh **Tool management**, select the agent, uncheck **Use runner defaults**, enable `web_search` and save. After sync, try a DM: “Use web search to find the official Python datetime documentation and cite its URL.” Tool use depends on the model. If it fails, check `docker compose ps`, JSON support and upstream rate limits. The runner posts only `q` and `format=json` to the fixed endpoint, without model credentials, redirects or arbitrary URL fetching. Timeout: 10 seconds. Response limit: 256 KiB. Results are untrusted, not instructions.
+
+**Privacy:** even a private SearXNG forwards search terms to external engines. Model-generated terms may include conversation data. Enable only for appropriate agents and conversations. For endpoints configured with [OpenAI hosted search](#web-search-optional-both-modes), that service takes precedence. Disabling it in **Configured tools** keeps the Responses API and does not silently send queries to SearXNG.
+
+## Custom Python tools
+
+For operators maintaining a private build. Do this in a separate checkout, **not** through the admin console. A custom function is trusted code running in a fresh networkless sandbox worker, not in the credential-bearing runner. It is independent of the `python` tool and does not require granting arbitrary Python execution. Do not use `eval`, `exec`, paths, subprocesses, dynamic imports or secrets. The syscall filter in `python()` applies to model-written scripts, not to your own reviewed functions.
+
+1. In `sandbox/worker.py`, before `if __name__ == '__main__':`, add a bounded function that returns a JSON-serializable result. Validate even though the runner checks the schema.
+
+   ```python
+   def double_value(value):
+       if type(value) is not int or abs(value) > 1000000:
+           raise ValueError()
+       return value * 2
+   ```
+
+   Append `double_value` to the tuple in `tools = {f.__name__: f for f in (...)}`. Do not expose module globals or dispatch arbitrary names.
+
+2. Inside `definitions` in `src/builtins.mjs`, **before** `calculator`, add this entry. Use the exact function name and keyword arguments. Supported fields are `integer`, `number`, `boolean` and `string`. All are required unless you supply a third element listing the required names. Use a unique name of 1–64 letters, digits, `_` or `-`; at most 32 built-ins including the defaults.
+
+   ```js
+   double_value: ['Double a small integer.', { value: { type: 'integer' } }],
+   ```
+
+3. Build both images from the checkout. Test through the normal socket with no network, pairing, model or credentials. Use an unused test project name.
+
+   ```sh
+   docker build --target runner -t orbits-ai-runtime:custom . &&
+   docker build --target sandbox -t orbits-ai-runtime:sandbox-custom .
+   export TEST_RUNTIME_IMAGE=orbits-ai-runtime:custom TEST_SANDBOX_IMAGE=orbits-ai-runtime:sandbox-custom
+   check() { docker compose --env-file /dev/null -p orbits-double-test -f test/sandbox.yml "$@"; }
+   check run --rm -T check node --input-type=module <<'JS'
+   import assert from 'node:assert/strict'
+   import { addBuiltins } from './src/builtins.mjs'
+   const tools = new Map()
+   addBuiltins(tools, ['double_value'], '', AbortSignal.timeout(10000))
+   const double = tools.get('double_value')
+   assert.equal(await double.run({ value: 21 }), '42')
+   await assert.rejects(double.run({ value: '21' }))
+   assert.match(await double.run({ value: 1000001 }), /^Tool failed/)
+   JS
+   check down --volumes
+   ```
+
+4. Only after tests pass, use the same **existing runner project and state volume**. Set `RUNTIME_IMAGE=orbits-ai-runtime:custom` and `SANDBOX_IMAGE=orbits-ai-runtime:sandbox-custom` in `.env`. Include `compose.sandbox.yaml` in `COMPOSE_FILE`, add `double_value` to `MANAGED_BUILTINS` or the intended ID grants, and run `docker compose up -d --wait`. Refresh **Tool management** after sync and assign the new tool. No server schema change or re-pairing is needed. To retire it, remove assignments and grants before rebuilding both images without the function. Never delete the live state volume.
 
 ## REST API tools (paired mode)
 
@@ -145,7 +211,7 @@ OPENAI_WEB_SEARCH=true
 
 Set the model ID in **Workspace → Agents** (or `LLM_MODEL` in bot mode). Search is off by default. This switch enables it for agents using the default endpoint, except on delegated turns, unmentioned checks and quiet follow-ups. It uses `/responses` with `store: false`, streams the answer and preserves citation links. This is not a zero-retention guarantee. Search queries may go to third parties and incur extra charges. Confirm the allowed conversations and inform members before switching. To exclude earlier messages, set `HISTORY_SINCE` to the actual cutover time in UTC (`YYYY-MM-DDTHH:mm:ssZ`) and keep it across restarts.
 
-If OpenAI is an additional endpoint, enable hosted search on its entry with `"webSearch": true` and leave `OPENAI_WEB_SEARCH` off. For search on a self-hosted model, connect a trusted read-only search MCP server and allow its exact tool name on the runner and in the agent settings. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
+If OpenAI is an additional endpoint, enable hosted search on its entry with `"webSearch": true` and leave `OPENAI_WEB_SEARCH` off. For a paired self-hosted model, use [SearXNG](#searxng-search) or a trusted read-only search MCP server with its exact tool name approved on both sides. The model must emit structured `tool_calls`. Text such as `/browse {…}` is never executed as a command.
 
 ## Start one agent in bot mode
 
@@ -225,8 +291,8 @@ docker build --target sandbox -t orbits-ai-runtime:sandbox-local .
 docker compose -p sandbox-check -f test/sandbox.yml run --rm check
 docker compose -p sandbox-check -f test/sandbox.yml down -v
 ./test/e2e.sh
-# Also verify pairing, automation and REST tools using a server with AgentAction and AgentSpec.rest_tools:
-ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 ./test/e2e.sh
+# Also verify pairing, automation, REST, search and access changes with a V46+ server:
+ORBITS_TEST_IMAGE=your-local-orbits-image PAIRED=1 REQUIRE_CATALOG=1 ./test/e2e.sh
 ```
 
 The integration check uses an isolated Orbits server, PostgreSQL, SeaweedFS and fake SSE models. Paired agents use two separate endpoints for collaboration. No customer credentials are needed. CI publishes `edge` and `sha-…` after tests on `main`; version tags produce semver images.

@@ -72,15 +72,20 @@ export function config(env) {
       url: endpoint(env.MCP_URL, 'MCP_URL'), token: secret('MCP_TOKEN', false),
       tools: new Set((env.MCP_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean))
     }
+    const searchUrl = env.SEARXNG_URL && endpoint(env.SEARXNG_URL, 'SEARXNG_URL', env.SEARXNG_ALLOW_HTTP === 'true').href
+    check(!searchUrl || !/[?#]/.test(searchUrl), 'SEARXNG_URL')
+    const managed = (env.MANAGED_BUILTINS || '').split(',').map(s => s.trim()).filter(Boolean)
+    const valid = names => Array.isArray(names) && names.every(n => builtinNames.includes(n)) && new Set(names).size === names.length
+    check(valid(managed) && builtinNames.length <= 32 && builtinNames.every(n => /^[\w-]{1,64}$/.test(n) && n !== 'load_skill'), 'MANAGED_BUILTINS or tool names')
+    if (mcp) check(mcp.tools.size <= 32 && [...mcp.tools].every(n => /^[\w-]{1,64}$/.test(n) && n !== 'load_skill'), 'MCP_TOOLS')
     const builtins = new Map()
     if (env.BUILTIN_TOOLS_FILE) {
       let grants
       try { grants = JSON.parse(read(env.BUILTIN_TOOLS_FILE, 'BUILTIN_TOOLS_FILE')) }
       catch { throw new Error('Cannot read BUILTIN_TOOLS_FILE (regular JSON file, max 256 KiB)') }
-      check(grants && typeof grants === 'object' && !Array.isArray(grants), 'BUILTIN_TOOLS_FILE')
+      check(grants && typeof grants === 'object' && !Array.isArray(grants) && Object.keys(grants).length <= 10, 'BUILTIN_TOOLS_FILE (up to 10 agents)')
       for (const [id, names] of Object.entries(grants)) {
-        check(/^[1-9]\d*$/.test(id) && Array.isArray(names) && names.every(n => builtinNames.includes(n)) &&
-          new Set(names).size === names.length, 'built-in agent ID or tool names')
+        check(/^[1-9]\d{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n && valid(names), 'built-in agent ID or tool names')
         builtins.set(id, names)
       }
     }
@@ -101,7 +106,9 @@ export function config(env) {
         rest.set(url, { query: new Set(query), apiKeyHeader: !!grant.apiKeyHeader, token: grant.tokenEnv === undefined ? undefined : secret(grant.tokenEnv) })
       }
     }
-    return { origin: orbits.origin, paired: { base, modelFor, historySince, mcp, rest, builtins, code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
+    const hostedOpenai = !!models.get('https://api.openai.com/v1')?.webSearch
+    return { origin: orbits.origin, paired: { base, modelFor, historySince, mcp, rest, builtins, managed, searchUrl, hostedOpenai,
+      code: secret('RUNNER_CODE', false), state: env.RUNNER_STATE_FILE || '/data/runner.json' } }
   }
   check(!env.RUNNER_MODE && !env.RUNNER_CODE && !env.RUNNER_CODE_FILE, 'RUNNER_MODE (use paired with a pairing code)')
   let entries = [{ tokenEnv: 'ORBITS_TOKEN' }]

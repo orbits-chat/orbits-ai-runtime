@@ -42,9 +42,9 @@ async function restGet(tool, args, signal) {
 }
 
 // Tool definitions and dispatch use the same per-request allowlist, including the current user's links.
-async function toolsFor({ skills, mcp, rest = [], builtins }, signal, client, transport, question) {
+async function toolsFor({ skills, mcp, rest = [], builtins, searchUrl, webSearch }, signal, client, transport, question) {
   const tools = new Map()
-  if (builtins?.length) addBuiltins(tools, builtins, question, signal)
+  if (builtins?.length) addBuiltins(tools, builtins, question, signal, webSearch ? undefined : searchUrl)
   if (skills.size) tools.set('load_skill', {
     description: 'Read one of your assigned Markdown instructions.',
     parameters: { type: 'object', properties: { name: { type: 'string', enum: [...skills.keys()] } }, required: ['name'], additionalProperties: false },
@@ -113,7 +113,7 @@ async function* completion(agent, messages, tools, signal) {
 async function* responses(agent, messages, functions, signal, onTool, run) {
   const input = [...messages]
   const tools = functions.map(fn => ({ type: 'function', ...fn, strict: false }))
-  const search = !agent.noTools && !agent.delegated
+  const search = !agent.noTools && !agent.delegated && !agent.disableHostedSearch
   if (search) tools.unshift({ type: 'web_search' })
   let remaining = agent.noTools || !tools.length ? 0 : maxCalls
   while (true) {
