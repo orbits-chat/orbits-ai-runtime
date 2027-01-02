@@ -98,7 +98,7 @@ async function serveModel(req, res) {
     res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [call] } }] })}\n\n`)
   } else if (participate) {
     assert.equal(tools, undefined)
-    delta(`POST: ${id} ${history.at(-1) === 'continue here' ? 'first' : 'second'}`)
+    delta(`POST: ${id} ${history.at(-1) === 'Which probe should we check?' ? 'first' : 'second'}`)
   } else if (automation) {
     if (history.at(-1) !== 'question' && history.at(-1) !== '@nova hello') assert.ok(!tools?.some(t => t.function.name === 'web_search'))
     const task = history.at(-1)
@@ -211,7 +211,9 @@ try {
     assert.ok(main.plain.message.streamId)
     await sleep(100)
     await send(proactiveChannel, '@nova too soon')
-    await send(proactiveChannel, 'continue here')
+    await send(proactiveChannel, 'Deployments stall during startup.')
+    await sleep(200)
+    await send(proactiveChannel, 'Which probe should we check?')
     const contributions = await until(() => {
       const rows = frames.flatMap(f => f.events?.events ?? []).filter(e => e.conversationId === proactiveChannel &&
         /^(nova|scout) (first|second)$/.test(e.plain?.message?.content?.text))
@@ -221,7 +223,8 @@ try {
     const [first, second] = discussion
     assert.notEqual(first.id, second.id)
     assert.ok(first.history.includes('answer: @nova hello'))
-    assert.deepEqual(second.history.slice(-2), ['continue here', `${first.id} first`])
+    assert.deepEqual(first.history.slice(-2), ['Deployments stall during startup.', 'Which probe should we check?'])
+    assert.deepEqual(second.history.slice(-2), ['Which probe should we check?', `${first.id} first`])
     assert.ok(second.history[0].includes(`@${first.id}`))
     assert.deepEqual(contributions.map(e => e.plain.message.content.text), [`${first.id} first`, `${second.id} second`])
     assert.ok(contributions.every(e => !e.plain.message.threadRootSeq && !e.plain.message.streamId && !e.plain.message.content.mentions))

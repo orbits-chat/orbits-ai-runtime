@@ -565,6 +565,87 @@ function transcript(messages) {
   return JSON.parse(messages[1].content.split('\n')[1])
 }
 
+test('give people a pause before volunteering; only the latest turn can spend the interval or a runner slot', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const [s] = channelPair()
+  const claims = []
+  s.request = async ({ agentAction }) => { claims.push(agentAction.triggerSeq); return {} }
+  const first = s.receive(post(1, '8', 'Is the rollout stuck?'))
+  t.mock.timers.tick(4000)
+  const next = s.receive(post(2, '9', 'Which health check is failing?'))
+  t.mock.timers.tick(4999)
+  assert.deepEqual(claims, [])
+  assert.equal(s.runner.running, 0)
+  assert.deepEqual(s.runner.starts, [])
+  t.mock.timers.tick(1)
+  await Promise.all([first, next])
+  assert.deepEqual(claims, ['2'])
+  assert.equal(s.runner.running, 0)
+
+  s.conversations.clear()
+  const request = s.request
+  s.request = op => op.listConversations ? Promise.resolve({ conversations: { conversations: [{ id: '7', kind: 'CHANNEL' }] } }) : request(op)
+  const batch = [s.receive(post(3, '8', 'One more thing')), s.receive(post(4, '8', 'What about startup probes?'))]
+  await s.refresh
+  t.mock.timers.tick(5000)
+  await Promise.all(batch)
+  assert.deepEqual(claims, ['2', '4'])
+})
+
+test('a reaction, thread answer, edit, mention, removal or disconnect cancels a pending check before reservation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  for (const scenario of ['reaction', 'thread', 'edit', 'mention', 'removal', 'archive', 'close']) {
+    const [s] = channelPair()
+    let direct = 0
+    s.request = async op => { assert.ok(op.getHistory); return { events: {} } }
+    s.reply = async () => { direct++ }
+    const pending = s.receive(post(1, '8', 'Who can check this?'))
+    if (scenario === 'reaction') await s.receive(post(2, '8', 'ㅋㅋ 👍'))
+    if (scenario === 'thread') await s.receive(post(2, '9', 'Already fixed.', { threadRootSeq: '1' }))
+    if (scenario === 'edit') await s.receive({ conversationId: '7', seq: '2', plain: { edit: { targetSeq: '1' } } })
+    if (scenario === 'mention') await s.receive(post(2, '8', '', { content: { text: '@atlas why?', mentions: [{ userId: '1' }] } }))
+    if (scenario === 'removal') s.frame({ conversationRemoved: { conversationId: '7' } })
+    if (scenario === 'archive') s.remember({ id: '7', kind: 'CHANNEL', archived: true })
+    if (scenario === 'close') s.close()
+    t.mock.timers.tick(5000)
+    await pending
+    assert.equal(direct, Number(scenario === 'mention'))
+    assert.equal(s.runner.starts.length, direct)
+  }
+})
+
+test('volunteers see the current exchange only and leave human quotes, missing context and superseded turns alone', async t => {
+  const calls = []
+  const base = await fixture(t, (_req, res, body) => {
+    calls.push(body.messages)
+    stream(res, { content: 'POST: Check the health endpoint.' })
+  })
+  const old = post(1, '9', 'stale topic')
+  const recent = { ...post(2, '9', 'Deployment failed.'), createdAt: '700000' }
+  const current = { ...post(3, '8', 'Which check failed?'), createdAt: '701000' }
+  const quoted = { ...current, plain: { message: { ...current.plain.message, replyToSeq: '2' } } }
+  const later = { ...post(4, '9', 'Resolved.'), createdAt: '702000' }
+  const scenarios = [[old, recent, current], [recent, quoted], [quoted], [recent, current, later], [recent],
+    [recent, current, { ...later, plain: { edit: { targetSeq: '3', content: { text: 'Resolved.' } } } }]]
+  const posted = []
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const checks = scenarios.map(async (history, i) => {
+    const [s] = channelPair(base)
+    s.request = async op => {
+      if (op.getHistory) return { events: { events: history } }
+      if (op.agentAction.text) posted.push(i)
+      return { ok: {} }
+    }
+    await s.receive(history.includes(quoted) ? quoted : current)
+  })
+  t.mock.timers.tick(5000)
+  await Promise.all(checks)
+  assert.deepEqual(posted, [0])
+  assert.equal(calls.length, 1)
+  assert.deepEqual(transcript(calls[0]), ['[#1 P1]\nDeployment failed.', '[#2 P2]\nWhich check failed?'])
+  assert.match(calls[0][0].content, /Default to SKIP/)
+})
+
 test('mutual volunteers build on the committed reply to the same human, never on bot triggers or in a loop', async t => {
   const calls = [], claims = []
   const base = await fixture(t, (_req, res, body) => {
@@ -581,10 +662,14 @@ test('mutual volunteers build on the committed reply to the same human, never on
     timeline.push(e)
     return { sendResult: { conversationId: '7', seq: e.seq } }
   }
-  await Promise.all([a.receive(timeline[0]), b.receive(timeline[0])])
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const checks = [a.receive(timeline[0]), b.receive(timeline[0])]
+  t.mock.timers.tick(5000)
+  await Promise.all(checks)
   assert.deepEqual(calls.map(c => transcript(c.messages)),
     [['[#1 P1]\nWhich option?'], ['[#1 P1]\nWhich option?', '[#2 @atlas]\natlas view']])
   assert.match(calls[1].messages[0].content, /@atlas/)
+  assert.match(calls[1].messages[0].content, /Only join if #1 P1 .*critical gap/)
   assert.ok(calls.every(c => !c.tools))
   assert.equal(timeline.length, 3)
   a.cooldowns.clear(); b.cooldowns.clear()
@@ -596,6 +681,7 @@ test('mutual volunteers build on the committed reply to the same human, never on
 test('a silent peer leaves the floor open; missing or oversized contributions are never guessed', async t => {
   let calls = 0
   const base = await fixture(t, (_req, res) => stream(res, { content: ++calls === 1 ? 'SKIP' : 'POST: answer' }))
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const scenario of ['silent', 'removed', 'oversized']) {
     const [a, b] = channelPair(base)
     const question = post(1, '8', 'question')
@@ -607,13 +693,16 @@ test('a silent peer leaves the floor open; missing or oversized contributions ar
       return { sendResult: { conversationId: '7', seq: '2' } }
     }
     const before = calls
-    await Promise.all([a.receive(question), b.receive(question)])
+    const checks = [a.receive(question), b.receive(question)]
+    t.mock.timers.tick(5000)
+    await Promise.all(checks)
     assert.equal(calls - before, scenario === 'silent' ? 2 : 1)
     assert.equal(a.runner.running, 0)
   }
 })
 
-test('edits and withdrawals cancel a pending voluntary reply before inference', async () => {
+test('edits and withdrawals cancel a pending voluntary reply before inference', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   for (const change of [{ plain: { edit: { targetSeq: '1' } } }, { plain: { delete: { targetSeq: '1' } } }, { redacted: { targetSeq: '1' } }]) {
     const [a] = channelPair()
     a.request = async op => {
@@ -621,7 +710,9 @@ test('edits and withdrawals cancel a pending voluntary reply before inference', 
       await a.receive({ ...change, conversationId: '7', seq: '2' })
       return { ok: {} }
     }
-    await a.receive(post(1, '8', 'outdated'))
+    const check = a.receive(post(1, '8', 'outdated'))
+    t.mock.timers.tick(5000)
+    await check
     assert.equal(a.runner.running, 0)
   }
 })
@@ -634,14 +725,16 @@ test('a newer question supersedes in-flight voluntary replies without displacing
   })
   const [a, b] = channelPair(base)
   const posts = []
+  const old = post(1, '8', 'old question')
   for (const s of [a, b]) s.request = async op => {
-    if (op.getHistory) return { events: {} }
+    if (op.getHistory) return { events: { events: [old] } }
     if (op.agentAction?.text) posts.push(op.agentAction.text)
     if (op.streamEnd) posts.push(op.streamEnd.final.plain.message.content.text)
     return { ok: {} }
   }
-  const old = post(1, '8', 'old question')
+  t.mock.timers.enable({ apis: ['setTimeout'] })
   const pending = [a.receive(old), b.receive(old)]
+  t.mock.timers.tick(5000)
   await started.promise
   const fresh = post(2, '8', '@atlas new question')
   fresh.plain.message.content.mentions = [{ userId: '1' }]
@@ -734,8 +827,16 @@ test('unmentioned participation requires a reservation, skips silently, respects
   s.remember({ id: '3', kind: 'CHANNEL' })
   const msg = (seq, createdAt, text) => ({ senderId: '4', conversationId: '2', seq, createdAt, plain: { message: { content: { text } } } })
   const actions = []
+  let latest
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const send = event => {
+    latest = event
+    const check = s.receive(event)
+    t.mock.timers.tick(5000)
+    return check
+  }
   s.request = async op => {
-    if (op.getHistory) return { events: { events: [msg('1', '110', 'private'), msg('2', '121', 'context')] } }
+    if (op.getHistory) return { events: { events: [msg('1', '110', 'private'), msg('2', '121', 'context'), latest] } }
     actions.push(op.agentAction)
     if (op.agentAction.triggerSeq === '5') throw new Error('not human', { cause: 'FORBIDDEN' })
     return { ok: {} }
@@ -745,13 +846,13 @@ test('unmentioned participation requires a reservation, skips silently, respects
   const other = msg('4', '131', 'addressed to someone else')
   other.plain.message.content.mentions = [{ userId: '8' }]
   await s.receive(other)
-  await s.receive(msg('5', '132', 'bot'))
-  await s.receive(msg('6', '133', 'skip'))
-  await s.receive(msg('7', '134', 'too soon'))
+  await send(msg('5', '132', 'bot'))
+  await send(msg('6', '133', 'skip'))
+  await send(msg('7', '134', 'too soon'))
   assert.deepEqual(calls, [['[#1 P1]\ncontext', '[#2 P1]\nskip']])
   assert.deepEqual(actions.map(a => a.triggerSeq), ['5', '6'])
   s.cooldowns.clear()
-  await s.receive(msg('8', '135', 'speak'))
+  await send(msg('8', '135', 'speak'))
   assert.deepEqual(actions.at(-1), { conversationId: '2', triggerSeq: '8', text: 'Useful.' })
   assert.ok(s.threads.has('2:8'))
   assert.equal(s.runner.running, 0)
